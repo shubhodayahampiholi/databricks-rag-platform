@@ -35,8 +35,7 @@ CREATE TABLE IF NOT EXISTS bronze_documents (
   is_deleted             BOOLEAN,
   valid_from             TIMESTAMP,
   valid_to               TIMESTAMP
-) USING DELTA
-TBLPROPERTIES (delta.enableChangeDataFeed = true);
+) USING DELTA;
 
 -- COMMAND ----------
 

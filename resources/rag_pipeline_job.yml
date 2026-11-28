@@ -70,14 +70,6 @@ resources:
               - "${workspace.file_path}/src/silver/config/extraction.yml"
               - "--source-metadata-path"
               - "${workspace.file_path}/src/metadata/config/source_metadata.yml"
-              - "--checkpoint-location"
-              - "/Volumes/${var.team_catalog}/${var.team_schema}/pipeline_checkpoints/silver_process"
-              # Same caveat as bronze_ingest above -- bronze_documents'
-              # content column means CDF rows carry full file bytes too.
-              - "--max-files-per-trigger"
-              - "500"
-              - "--max-bytes-per-trigger"
-              - "2g"
 
       environments:
         - environment_key: bronze_env

@@ -2,18 +2,25 @@
 Silver pipeline: bronze_documents -> silver_documents, one row per
 doc_id, current state only (no history -- bronze already keeps that).
 
-Reads bronze incrementally via Delta Change Data Feed, not a plain
-streaming read: bronze's own SCD2 merge constantly performs non-append
-updates (closing out superseded rows), which a plain Structured
-Streaming read of a Delta table rejects outright (confirmed empirically
-in the Lakeflow-based version of this pipeline). CDF is specifically
-built to expose row-level updates as proper incremental events, which is
-exactly what's needed here. The feed is filtered to _change_type IN
-('insert', 'update_postimage') AND valid_to IS NULL -- i.e. only rows
-that just BECAME the current version of a path; the "close out the old
-row" half of every update is deliberately excluded, since re-processing
-a row that just stopped being current would mean extracting content
-that's no longer relevant.
+Reads bronze as a plain batch query, filtered by a watermark
+(ingestion_timestamp > MAX(processed_at) already in silver), not a
+streaming read. This used to be a Change Data Feed stream, specifically
+to tolerate bronze's non-append SCD2 updates without erroring (a plain
+streaming read breaks on those outright). Once off Lakeflow, that whole
+mechanism turned out to be unnecessary complexity: silver is a plain
+script with full read access to both tables, so a watermark in a column
+we already have (processed_at) gives the same "only what's new since
+last run" result as the streaming checkpoint did, without a checkpoint
+location, without delta.enableChangeDataFeed, and without the
+checkpoint-to-table-identity coupling that broke twice during schema
+testing (DIFFERENT_DELTA_TABLE_READ_BY_STREAMING_SOURCE) -- a watermark
+column has no such hidden binding; drop and recreate a table, and it
+just reads as whatever's in the fresh one.
+
+This does NOT cover batch-size safety at volume (processing all new
+rows discovered since the watermark in one pass, with full file content
+per row) -- that's a real, separate gap, tracked as its own follow-up,
+not silently solved here.
 
 Run as a Databricks Job task (spark_python_task), not a notebook -- same
 reasoning as bronze/volume_to_bronze_ingestion.py.
@@ -40,7 +47,7 @@ if "--src-root" in sys.argv:
         sys.path.insert(0, _src_root)
 
 import argparse
-import os
+import datetime
 
 import yaml
 from pyspark.sql import SparkSession
@@ -106,7 +113,7 @@ def _make_extract_udf(extraction_config):
     return F.udf(_extract_row, EXTRACTION_SCHEMA)
 
 
-def _process_batch(batch_df, _batch_id, bronze_table, silver_table, extract_udf, volume_root, meta):
+def _process_batch(batch_df, bronze_table, silver_table, extract_udf, volume_root, meta):
     if batch_df.isEmpty():
         return
 
@@ -176,14 +183,6 @@ def main():
     parser.add_argument("--source-volume-path", required=True)
     parser.add_argument("--extraction-config-path", required=True)
     parser.add_argument("--source-metadata-path", required=True)
-    parser.add_argument("--checkpoint-location", required=True)
-    # Conservative defaults -- not measured against this workload's real
-    # file-size distribution. bronze_documents' `content` column means
-    # each CDF row carries full file bytes, same memory concern as
-    # Auto Loader's binaryFile reads in bronze -- tune after watching a
-    # real run's memory/time profile, especially at 28K+ files.
-    parser.add_argument("--max-files-per-trigger", type=int, default=500)
-    parser.add_argument("--max-bytes-per-trigger", default="2g")
     args = parser.parse_args()
 
     spark = SparkSession.builder.getOrCreate()
@@ -199,27 +198,23 @@ def main():
         "product": source_metadata.get("meta_product"),
     }
 
-    bronze_changes = (
-        spark.readStream.format("delta")
-        .option("readChangeFeed", "true")
-        .option("maxFilesPerTrigger", args.max_files_per_trigger)
-        .option("maxBytesPerTrigger", args.max_bytes_per_trigger)
-        .table(args.bronze_table)
-        .filter(F.col("_change_type").isin("insert", "update_postimage") & F.col("valid_to").isNull())
+    # Watermark: everything in bronze with a newer ingestion_timestamp
+    # than the latest thing silver has already processed. NULL (no rows
+    # yet, or a freshly recreated table) means "process everything" --
+    # handled by defaulting to the epoch rather than skipping the filter,
+    # so this stays one code path, not a special-cased first run.
+    last_watermark = (
+        spark.table(args.silver_table).agg(F.max("processed_at")).collect()[0][0]
+        or datetime.datetime(1970, 1, 1)
     )
 
-    (
-        bronze_changes.writeStream
-        .foreachBatch(
-            lambda df, bid: _process_batch(
-                df, bid, args.bronze_table, args.silver_table, extract_udf, args.source_volume_path, meta
-            )
-        )
-        .option("checkpointLocation", args.checkpoint_location)
-        .trigger(availableNow=True)
-        .start()
-        .awaitTermination()
+    new_bronze_rows = (
+        spark.table(args.bronze_table)
+        .filter(F.col("valid_to").isNull())
+        .filter(F.col("ingestion_timestamp") > F.lit(last_watermark))
     )
+
+    _process_batch(new_bronze_rows, args.bronze_table, args.silver_table, extract_udf, args.source_volume_path, meta)
 
 
 if __name__ == "__main__":
