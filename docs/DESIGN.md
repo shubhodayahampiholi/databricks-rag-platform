@@ -373,7 +373,7 @@ meta_department          string    -- see Access model below
 meta_region               string
 meta_product              string
 parsing_method_used       string
-parse_status               string   -- "success" | "failed" | "SKIPPED_MAX_SIZE" (see note)
+parse_status               string   -- granular, NOT collapsed: "success" | "corrupt" | "empty" | "no_extraction_rule_matched" | "SKIPPED_MAX_SIZE" (see note)
 full_text                  string
 sections                   array<struct<heading: string, text: string, position: int>>
 raw_parsed_data             variant  -- ai_parse_document's full response, verbatim; NULL for the two UDF engines
@@ -385,16 +385,19 @@ parsed_at                    timestamp  -- also the watermark column
 Current state only, one row per `doc_id` — no history here (bronze already
 keeps that). No `error_message` column — see failures table below.
 
-**`parse_status` is mostly binary, plus one explicit skip state.** The
-underlying engines can report `empty`, `corrupt`, `no_extraction_rule_
-matched` — collapsed to "success"/"failed" here, since for retrieval
-purposes all three non-success reasons mean the same practical thing (no
-usable text); the detailed reason is NOT lost, see failures table below.
-`SKIPPED_MAX_SIZE` is kept as its own distinct value rather than folded
-into "failed" — it isn't a failure, it's a deliberate, reversible skip
-(see Batching and oversized-file guardrails above), and collapsing it
-into "failed" would make it indistinguishable from a real parse error
-when deciding whether a file is worth re-examining.
+**Correction to an earlier version of this doc**: `parse_status` is NOT
+collapsed to a binary success/failed on this table — the code writes the
+full granular value (`success`/`corrupt`/`empty`/`no_extraction_rule_
+matched`/`SKIPPED_MAX_SIZE`) directly into `silver_documents.parse_status`
+every time. An earlier version of this section claimed otherwise (that
+granular detail only survived in the failures table because this column
+collapsed it) — that was wrong, not just imprecisely worded; verified
+against the actual pipeline code, not assumed. The real, correct
+distinction between this column and `silver_parse_failures` below is
+**current-state vs. history**, not granular-vs-collapsed: this column
+always shows the *latest* outcome for a `doc_id`; the failures table is
+append-only and keeps every past non-success outcome even after a later
+run supersedes it.
 
 **`raw_parsed_data` preserves `ai_parse_document`'s full `VARIANT`
 response verbatim** — this closes one of the two items that were
@@ -407,6 +410,20 @@ and `custom_extraction`, which never produce a `VARIANT` at all; NULL
 for `SKIPPED_MAX_SIZE` and skipped (deleted/out-of-scope) rows, which
 never reach an engine.
 
+**`full_text`/`sections` are kept on this table only until
+`silver_document_extracts` exists — not a permanent part of the
+schema.** They're genuinely needed today: for `custom_extraction` and
+`azure_document_intelligence` there's no raw blob equivalent to
+`raw_parsed_data`, so these columns are the *only* captured output for
+those engines; dropping them now would make that content unrecoverable
+without re-running extraction. For `ai_parse_document` rows they're
+already redundant in principle with `raw_parsed_data` (same information,
+pre-interpreted by the known-flawed uniform-`content` logic below).
+Once `silver_document_extracts` exists and holds the interpreted content
+for every engine at element grain, these two columns become redundant
+for all three engines and should be dropped from `silver_documents` as
+part of that change — not before, since nothing would replace them yet.
+
 ### Parse failures (`silver_parse_failures`)
 
 Append-only — a real history of parse attempts, which
@@ -417,9 +434,13 @@ leave no trace of the failures). Holds the **granular** reason
 need genuinely different responses: `corrupt` means the file itself is
 bad (nothing to do); `empty` means it ran clean but found no text
 (possibly needs OCR escalation); `no_extraction_rule_matched` means a
-config gap (someone needs to add a mapping). `SKIPPED_MAX_SIZE` rows are
-NOT written here — they're a deliberate skip, not an attempt that
-failed. Schema:
+config gap (someone needs to add a mapping). `SKIPPED_MAX_SIZE` rows ARE
+also written here, despite not being a parse failure — the table's real
+job is preserving history that current-state-only `silver_documents`
+can't, and that applies to "this file was skipped for size" exactly as
+much as to a real failure: without a row here, the fact that a file was
+ever skipped is silently lost the moment it's later reconsidered (file
+shrinks, or `max_file_size_mb` is raised) and reprocessed. Schema:
 
 ```
 doc_id                 string

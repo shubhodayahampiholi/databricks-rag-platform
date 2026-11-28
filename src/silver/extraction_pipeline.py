@@ -30,12 +30,15 @@ every new row's full binary content.
 Oversized-file skip: files above config.max_file_size_mb (default 100)
 never reach any extraction engine -- they're written straight to
 silver_documents with parse_status "SKIPPED_MAX_SIZE" and zero parsing
-cost. The watermark alone would keep such a file from ever being looked
-at again once its parsed_at is set -- which is correct until an operator
-raises max_file_size_mb, at which point previously-skipped files that
-now fit must become eligible again regardless of watermark. That's
-handled by a second candidate query (see _reconsidered_oversized_ids)
-run every time, not by special-casing a config change.
+cost, and also logged to silver_parse_failures (not a parse failure,
+but silver_documents being current-state-only would otherwise lose the
+fact a file was ever skipped the moment it's later reconsidered). The
+watermark alone would keep such a file from ever being looked at again
+once its parsed_at is set -- which is correct until an operator raises
+max_file_size_mb, at which point previously-skipped files that now fit
+must become eligible again regardless of watermark. That's handled by
+a second candidate query in main() (reconsidered_ids) run every time,
+not by special-casing a config change.
 
 Deletion suppression: a deletion for a doc_id silver has never known to
 be alive is dropped before being written -- nothing to clean up if
@@ -328,14 +331,25 @@ def _process_batch(
         .withColumn("parsed_at", F.current_timestamp())
     )
 
-    # Failures: only rows that actually went through an extraction
-    # attempt (not deletions, out-of-scope skips, or oversized skips)
-    # and didn't succeed. Append-only -- a history of attempts over
-    # time, not a current-state projection. Shares the same parsed_at
-    # value as the corresponding silver_documents row -- one timestamp
-    # computed above, not two separate current_timestamp() calls that
-    # could drift apart by a few milliseconds.
-    failures = extracted_rows.filter(F.col("parse_status") != "success").select(FAILURE_COLUMNS)
+    # Failures: everything that did NOT end in success, excluding plain
+    # deletions/out-of-scope skips (those were never a document worth
+    # extracting in the first place, so there's no attempt to log).
+    # This includes SKIPPED_MAX_SIZE -- it isn't a parse failure, but
+    # silver_documents is current-state-only, so without a row here the
+    # fact that a file was ever skipped for size is silently lost the
+    # moment it's later reconsidered (file shrinks, or max_file_size_mb
+    # is raised) and reprocessed. The table's actual job is preserving
+    # history current-state-only silver_documents can't -- that applies
+    # to this outcome exactly as much as to corrupt/empty/
+    # no_extraction_rule_matched. Append-only, not a current-state
+    # projection. Shares the same parsed_at value as the corresponding
+    # silver_documents row -- one timestamp computed above per row set,
+    # not separate current_timestamp() calls that could drift apart by
+    # a few milliseconds.
+    failures = (
+        extracted_rows.filter(F.col("parse_status") != "success").select(FAILURE_COLUMNS)
+        .unionByName(oversized_rows.select(FAILURE_COLUMNS))
+    )
     if not failures.isEmpty():
         failures.write.format("delta").mode("append").saveAsTable(failures_table)
 
