@@ -118,7 +118,12 @@ _BASE_SCHEMA = StructType([
 ])
 
 _STICKY_HEADER_TYPES = ["title", "section_header"]
-_MARGINALIA_TYPES = ["page_footer", "page_header", "page_number"]
+# "signature" confirmed live against real pdf offer letters -- a
+# signature block/line, not substantive content to embed. "footnote"
+# (also confirmed live) is deliberately NOT here -- treated as body,
+# since footnotes are usually real content (a clarification, a caveat)
+# just rendered smaller, not marginalia.
+_MARGINALIA_TYPES = ["page_footer", "page_header", "page_number", "signature"]
 _PAGE_CONTEXT_TYPES = _STICKY_HEADER_TYPES + _MARGINALIA_TYPES
 
 # Wider than parsing_ai_parse_document.py's own cast -- that module only

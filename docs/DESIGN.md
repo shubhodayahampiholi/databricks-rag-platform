@@ -597,14 +597,18 @@ engine call); anything else is `"plain_text"` — `description` and
 **`element_role` and sticky-header carry-forward — researched against
 production practice, not invented.** `element_role` buckets
 `element_type` into `"page_context"` (`title`, `section_header`,
-`page_footer`, `page_header`, `page_number`) and `"body"` (everything
-else). The marginalia trio is unambiguous: `page_number` alone was 117
-of ~440 sampled elements — more common per-slide than real body text —
-and embedding running boilerplate like that is pure noise, a false-
-keyword-match risk, not signal. `title`/`section_header` are different:
-they're real content, just not chunkable on their own — a standalone
-`"Quarterly Revenue Review"` row with nothing else is a useless chunk,
-and worse, severs the title from the content it labels.
+`page_footer`, `page_header`, `page_number`, `signature`) and `"body"`
+(everything else, `footnote` included — confirmed real content, just
+rendered smaller, not marginalia). The marginalia set is unambiguous:
+`page_number` alone was 117 of ~440 sampled elements — more common
+per-slide than real body text — and embedding running boilerplate like
+that is pure noise, a false-keyword-match risk, not signal. `signature`
+was confirmed live against real multi-page pdf offer letters (a
+signature block/line, not substantive content). `title`/`section_header`
+are different from the marginalia set: they're real content, just not
+chunkable on their own — a standalone `"Quarterly Revenue Review"` row
+with nothing else is a useless chunk, and worse, severs the title from
+the content it labels.
 
 The fix, confirmed against production practice (Unstructured.io's
 `chunk_by_title`, which closes a chunk only at the *next* title, not at
@@ -624,14 +628,44 @@ correctly attached to its own slide. 46 `title` rows and 45
 `section_header` rows were synthesized this way across the current
 test corpus.
 
-This keeps gold's job exactly as stateless as intended: read one
-`group_key`, its title/section_header row (if any has appeared anywhere
-earlier in the document) is already sitting right there, real or
-carried — no cross-slide lookup needed downstream. Only `ai_parse_document`-
-sourced rows participate — `custom_parsing`/`azure_document_intelligence`
-never produce a `title`/`section_header`-typed element at all, so
-`shred_sections` has no equivalent logic and nothing needs to special-case
-around it.
+This keeps gold's job stateless **for pptx specifically**: read one
+`group_key` (slide), its title/section_header row (if any has appeared
+anywhere earlier in the document) is already sitting right there, real
+or carried — no cross-slide lookup needed.
+
+**pdf/docx need a genuinely different chunking unit, confirmed live
+against real multi-page documents, not assumed from pptx's behavior.**
+A page is pagination, not a semantic boundary. Verified on a real
+9-page offer letter: page `"1"` alone carries five distinct real
+`section_header`s ("PLACE OF POSTING", "PERFORMANCE OF DUTIES",
+"COMPENSATION", "REWARDING RESULTS PLAN", "TERMINATION OF EMPLOYMENT")
+— chunking by page would merge five distinct legal clauses into one
+chunk. In the other direction: "TERMINATION OF EMPLOYMENT" starts on
+page 1 and page 2 has no section header of its own at all — its content
+is still part of that same clause, continuing across the page boundary.
+Both directions of the problem are real, not hypothetical. Also
+confirmed: `title` is page-local for pdf too, not document-level (one
+real multi-page resume had three separate `title` elements, one per
+page) — same behavior as pptx's per-slide title, handled correctly by
+the same carry-forward logic either way.
+
+The consequence for gold: pdf/docx chunking must walk the **real**
+elements only (`element_id IS NOT NULL`), in `position` order, starting
+a new chunk at every real `title`/`section_header` regardless of which
+`group_key` it falls in — the carry-forward *rows* (synthesized,
+`element_id IS NULL`) aren't wrong, they're just answering a different
+question (page-level lookup) than this algorithm needs (section-level
+grouping), so gold's pdf path ignores them rather than reading them.
+Chunking strategy is therefore selected by `file_type` (from
+`silver_documents`, joined in), not by `group_key` or
+`parsing_method_used` — `ai_parse_document` alone covers both pptx
+(slide-grain) and pdf/docx (section-grain), so neither of those columns
+can distinguish the two on its own.
+
+Only `ai_parse_document`-sourced rows participate in any of this —
+`custom_parsing`/`azure_document_intelligence` never produce a
+`title`/`section_header`-typed element at all, so `shred_sections` has
+no equivalent logic and nothing needs to special-case around it.
 
 **Incrementality** — candidates are `silver_documents` rows with
 `parsed_at > watermark` (watermark = `MAX(extracted_at)` in
