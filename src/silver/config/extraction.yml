@@ -1,15 +1,20 @@
 extraction:
   defaults:
-    pdf: "pymupdf_standard"
-    docx: "python_docx_standard"
-    xlsx: "openpyxl_standard"
-    text: "plain_text_decode"
+    pdf: "ai_parse_document"
+    docx: "ai_parse_document"
+    pptx: "ai_parse_document"
+    xlsx: "custom_extraction"
+    xls: "custom_extraction"
+    text: "custom_extraction"
   overrides:
+    # Example: this path's PDFs must go through Azure Document
+    # Intelligence instead of the platform default, per a regional
+    # regulatory/compliance requirement -- not a quality judgment on
+    # ai_parse_document, a team-specific constraint. This is the
+    # "end teams have flexibility" mechanism: each team's own copy of
+    # this file chooses per file_type, with path-scoped exceptions for
+    # anything narrower than their whole default.
     - path_prefix: "contracts_scanned/"
       file_type: "pdf"
-      method: "azure_document_intelligence_ocr"
-      on_failure: "atomic"
-    - path_prefix: "reports_digital/"
-      file_type: "pdf"
-      method: "pymupdf_standard"
+      method: "azure_document_intelligence"
       on_failure: "atomic"

@@ -81,9 +81,8 @@ resources:
           spec:
             client: "2"
             dependencies:
-              - pymupdf
-              - python-docx
               - openpyxl
+              - xlrd
               - azure-ai-documentintelligence
       # Triggered manually for now -- add a schedule once the freshness
       # SLA is decided.

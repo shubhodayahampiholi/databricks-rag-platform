@@ -1,10 +1,16 @@
 """
-OCR extraction via Azure AI Document Intelligence, used specifically for
-scanned/image-based PDFs where pymupdf_standard would return empty text.
+Extraction via Azure AI Document Intelligence -- one of two primary
+engines for pdf/docx/pptx (alongside ai_parse_document), not just an OCR
+fallback for scanned PDFs. Which engine a given path/file_type actually
+uses is a team config decision (src/silver/config/extraction.yml),
+driven by regulatory/compliance requirements in some regions and
+extraction-quality preference in others -- see project history.
 
 This function has NOT been executed against a real Azure resource -- no
 credentials or endpoint are available in the environment this was
-authored in. Unlike the other extraction methods, this one is written
+authored in (the `platform-document-intelligence` secret scope doesn't
+exist in the test workspace this was verified against). Unlike
+ai_parse_document, which was confirmed live, this one is written
 correctly to the best of current documentation, not verified by running
 it. Two things specifically worth checking before first real use:
 
@@ -19,7 +25,7 @@ it. Two things specifically worth checking before first real use:
 from azure.ai.documentintelligence import DocumentIntelligenceClient
 from azure.core.credentials import AzureKeyCredential
 
-from utils.extraction_methods import ExtractionResult, ExtractionSection
+from utils.custom_extraction import ExtractionResult, ExtractionSection
 
 # Databricks secret scope holding the Document Intelligence endpoint and
 # key. Provisioned once per platform, not per team -- see PREREQUISITES.md.
@@ -34,12 +40,15 @@ def _get_client() -> DocumentIntelligenceClient:
     )
 
 
-def azure_document_intelligence_ocr(content: bytes) -> ExtractionResult:
+def azure_document_intelligence(content: bytes) -> ExtractionResult:
     """
-    Uses the "prebuilt-read" model specifically -- it performs OCR and
-    returns plain text, without the added cost and complexity of
-    "prebuilt-layout" (which also extracts tables and structure we don't
-    need here, since chunking already handles structure separately).
+    Uses the "prebuilt-read" model -- OCR plus plain text, without
+    "prebuilt-layout"'s added cost/complexity of also extracting tables
+    and structure, since chunking handles structure separately. Worth
+    revisiting if richer structure (comparable to ai_parse_document's
+    per-element output) turns out to matter once this is actually
+    tested against a real resource -- not changed here without being
+    able to verify either choice against live behavior.
     """
     try:
         client = _get_client()

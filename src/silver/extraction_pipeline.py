@@ -30,6 +30,18 @@ be alive is dropped before being written -- nothing to clean up if
 nothing was ever known. Answered from bronze's full history (a plain
 batch read -- bronze is a plain Delta table now, so there's no
 restriction on reading it however needed).
+
+Extraction: three engines, not a library per file type. pdf/docx/pptx
+go through ai_parse_document (Databricks-native) or
+azure_document_intelligence (Azure-native), chosen per team/path via
+config/extraction.yml -- a regulatory/compliance requirement in some
+regions, an extraction-quality preference in others. xlsx/xls/text go
+through custom_extraction, the narrow, explicit exception for formats
+neither native service covers (confirmed empirically: ai_parse_document
+rejects both outright). ai_parse_document is a SQL function, not a
+Python library, so it can't share a UDF with the other two -- the
+dataframe is routed by resolved method and split accordingly; see
+_process_batch.
 """
 import sys
 
@@ -57,17 +69,17 @@ from pyspark.sql.types import StructType, StructField, StringType, ArrayType, In
 from access.utils.scope import directory_scope_expr
 from utils.scd1 import apply_scd1
 from utils.extraction_config import resolve_extraction_method, load_extraction_config
-from utils.extraction_methods import (
-    pymupdf_standard, python_docx_standard, openpyxl_standard, plain_text_decode,
-)
-from utils.extraction_ocr import azure_document_intelligence_ocr
+from utils.extraction_ai_parse_document import apply_ai_parse_document
+from utils.custom_extraction import custom_extraction
+from utils.extraction_document_intelligence import azure_document_intelligence
 
-METHOD_DISPATCH = {
-    "pymupdf_standard": lambda content: pymupdf_standard(content),
-    "python_docx_standard": lambda content: python_docx_standard(content),
-    "openpyxl_standard": lambda content: openpyxl_standard(content),
-    "plain_text_decode": lambda content: plain_text_decode(content),
-    "azure_document_intelligence_ocr": lambda content: azure_document_intelligence_ocr(content),
+# Methods callable from a per-row Python UDF. ai_parse_document is
+# deliberately NOT here -- it's a SQL function, not a Python library,
+# and gets applied at the DataFrame level instead (see
+# apply_ai_parse_document, called directly on its own row subset below).
+UDF_METHOD_DISPATCH = {
+    "azure_document_intelligence": lambda file_type, content: azure_document_intelligence(content),
+    "custom_extraction": lambda file_type, content: custom_extraction(file_type, content),
 }
 
 EXTRACTION_SECTION_SCHEMA = ArrayType(StructType([
@@ -96,24 +108,33 @@ SILVER_COLUMNS = [
 ]
 
 
-def _make_extract_udf(extraction_config):
-    def _extract_row(source_path: str, file_type: str, content: bytes):
+def _make_resolve_method_udf(extraction_config):
+    """Routing only -- decides WHICH engine a row needs, doesn't run
+    any extraction itself. Needed before the dataframe can be split,
+    since ai_parse_document (SQL-level) and the UDF-callable methods
+    (azure_document_intelligence, custom_extraction) have to be applied
+    to different row subsets, not uniformly to every row."""
+    def _resolve(source_path: str, file_type: str):
         decision = resolve_extraction_method(source_path, file_type, extraction_config)
-        if decision.matched_rule == "none":
-            return (None, "no_extraction_rule_matched", "", [], None)
+        return decision.method  # None if matched_rule == "none"
 
-        extract_fn = METHOD_DISPATCH.get(decision.method)
+    return F.udf(_resolve, StringType())
+
+
+def _make_udf_extract_udf():
+    def _extract_row(method: str, file_type: str, content: bytes):
+        extract_fn = UDF_METHOD_DISPATCH.get(method)
         if extract_fn is None:
-            return (decision.method, "no_extraction_rule_matched", "", [], f"Unknown method: {decision.method}")
+            return (method, "no_extraction_rule_matched", "", [], f"Unknown method: {method}")
 
-        result = extract_fn(content)
+        result = extract_fn(file_type, content)
         sections = [(s.heading, s.text, s.position) for s in result.sections]
-        return (decision.method, result.status, result.full_text, sections, result.error_message)
+        return (method, result.status, result.full_text, sections, result.error_message)
 
     return F.udf(_extract_row, EXTRACTION_SCHEMA)
 
 
-def _process_batch(batch_df, bronze_table, silver_table, extract_udf, volume_root, meta):
+def _process_batch(batch_df, bronze_table, silver_table, resolve_method_udf, udf_extract_udf, volume_root, meta):
     if batch_df.isEmpty():
         return
 
@@ -154,9 +175,38 @@ def _process_batch(batch_df, bronze_table, silver_table, extract_udf, volume_roo
     distinct_content = extractable.dropDuplicates(["content_hash"]).select(
         "content_hash", "file_type", "source_path", "content"
     )
-    extraction_results = distinct_content.withColumn(
-        "extraction", extract_udf(F.col("source_path"), F.col("file_type"), F.col("content"))
+
+    # Routing only, not extraction -- decides which of the three engines
+    # (ai_parse_document, azure_document_intelligence, custom_extraction)
+    # each distinct piece of content needs, so the dataframe can be
+    # split accordingly below. ai_parse_document is a SQL function, not
+    # a Python library -- it cannot share a UDF with the other two.
+    with_method = distinct_content.withColumn(
+        "_method", resolve_method_udf(F.col("source_path"), F.col("file_type"))
+    )
+
+    ai_parse_rows = with_method.filter(F.col("_method") == "ai_parse_document")
+    udf_rows = with_method.filter(F.col("_method").isin(*UDF_METHOD_DISPATCH.keys()))
+    unmatched_rows = with_method.filter(
+        F.col("_method").isNull() | (~F.col("_method").isin("ai_parse_document", *UDF_METHOD_DISPATCH.keys()))
+    )
+
+    ai_parse_results = apply_ai_parse_document(ai_parse_rows).select(
+        "content_hash", *EXTRACTION_RESULT_COLUMNS
+    )
+    udf_results = udf_rows.withColumn(
+        "extraction", udf_extract_udf(F.col("_method"), F.col("file_type"), F.col("content"))
     ).select("content_hash", *[F.col(f"extraction.{c}").alias(c) for c in EXTRACTION_RESULT_COLUMNS])
+    unmatched_results = unmatched_rows.select(
+        "content_hash",
+        F.col("_method").alias("extraction_method_used"),
+        F.lit("no_extraction_rule_matched").alias("extraction_status"),
+        F.lit("").alias("full_text"),
+        F.lit(None).cast(EXTRACTION_SECTION_SCHEMA).alias("sections"),
+        F.lit(None).cast("string").alias("error_message"),
+    )
+
+    extraction_results = ai_parse_results.unionByName(udf_results).unionByName(unmatched_results)
     extracted_rows = extractable.join(extraction_results, "content_hash", "inner")
 
     skipped_rows = not_extractable
@@ -188,7 +238,8 @@ def main():
     spark = SparkSession.builder.getOrCreate()
 
     extraction_config = load_extraction_config(args.extraction_config_path)
-    extract_udf = _make_extract_udf(extraction_config)
+    resolve_method_udf = _make_resolve_method_udf(extraction_config)
+    udf_extract_udf = _make_udf_extract_udf()
 
     with open(args.source_metadata_path) as f:
         source_metadata = yaml.safe_load(f) or {}
@@ -214,7 +265,10 @@ def main():
         .filter(F.col("ingestion_timestamp") > F.lit(last_watermark))
     )
 
-    _process_batch(new_bronze_rows, args.bronze_table, args.silver_table, extract_udf, args.source_volume_path, meta)
+    _process_batch(
+        new_bronze_rows, args.bronze_table, args.silver_table,
+        resolve_method_udf, udf_extract_udf, args.source_volume_path, meta,
+    )
 
 
 if __name__ == "__main__":
