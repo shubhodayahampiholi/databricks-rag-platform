@@ -17,8 +17,10 @@ USE SCHEMA IDENTIFIER(:schema);
 -- COMMAND ----------
 
 -- Bronze: source of truth. Every file version ever captured, full
--- history retained via manual SCD2 (is_current/valid_from/valid_to) --
--- see src/bronze/utils/scd2.py for the merge logic that maintains this.
+-- history retained via manual SCD2 (valid_from/valid_to; current =
+-- valid_to IS NULL, no separate boolean -- the two would always move
+-- in lockstep, which just means one is redundant) -- see
+-- src/bronze/utils/scd2.py for the merge logic that maintains this.
 CREATE TABLE IF NOT EXISTS bronze_documents (
   doc_id                STRING,
   content                BINARY,
@@ -32,8 +34,7 @@ CREATE TABLE IF NOT EXISTS bronze_documents (
   in_scope               BOOLEAN,
   is_deleted             BOOLEAN,
   valid_from             TIMESTAMP,
-  valid_to               TIMESTAMP,
-  is_current             BOOLEAN
+  valid_to               TIMESTAMP
 ) USING DELTA
 TBLPROPERTIES (delta.enableChangeDataFeed = true);
 

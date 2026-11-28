@@ -14,6 +14,11 @@ single MERGE --
 One atomic MERGE performs both the close-out and the insert together.
 Not Lakeflow's apply_changes: this is a plain Delta table, written to
 directly, with no streaming-source or self-reference restrictions.
+
+"Current" is tracked by valid_to IS NULL alone -- no separate
+is_current boolean. The two would always move in lockstep (every place
+one gets set, so does the other), which is exactly the sign that one of
+them is redundant rather than a safety net.
 """
 from delta.tables import DeltaTable
 from pyspark.sql import DataFrame, Window
@@ -35,7 +40,7 @@ def apply_scd2(target_table: str, changes_df: DataFrame, key_col: str, sequence_
 
     existing_current = (
         spark.table(target_table)
-        .filter("is_current = true")
+        .filter("valid_to IS NULL")
         .select(
             F.col(key_col).alias("_existing_key"),
             F.col(sequence_col).alias("_existing_sequence"),
@@ -54,14 +59,13 @@ def apply_scd2(target_table: str, changes_df: DataFrame, key_col: str, sequence_
     target = DeltaTable.forName(spark, target_table)
     (
         target.alias("t")
-        .merge(staged.alias("s"), f"t.{key_col} = s._merge_key AND t.is_current = true")
-        .whenMatchedUpdate(set={"is_current": "false", "valid_to": f"s.{sequence_col}"})
+        .merge(staged.alias("s"), f"t.{key_col} = s._merge_key AND t.valid_to IS NULL")
+        .whenMatchedUpdate(set={"valid_to": f"s.{sequence_col}"})
         .whenNotMatchedInsert(
             values={
                 **{c: f"s.{c}" for c in changes_df.columns},
                 "valid_from": f"s.{sequence_col}",
                 "valid_to": "CAST(NULL AS TIMESTAMP)",
-                "is_current": "true",
             }
         )
         .execute()

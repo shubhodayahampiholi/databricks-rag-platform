@@ -9,14 +9,14 @@ Streaming read of a Delta table rejects outright (confirmed empirically
 in the Lakeflow-based version of this pipeline). CDF is specifically
 built to expose row-level updates as proper incremental events, which is
 exactly what's needed here. The feed is filtered to _change_type IN
-('insert', 'update_postimage') AND is_current = true -- i.e. only rows
+('insert', 'update_postimage') AND valid_to IS NULL -- i.e. only rows
 that just BECAME the current version of a path; the "close out the old
 row" half of every update is deliberately excluded, since re-processing
 a row that just stopped being current would mean extracting content
 that's no longer relevant.
 
 Run as a Databricks Job task (spark_python_task), not a notebook -- same
-reasoning as bronze/ingest.py.
+reasoning as bronze/volume_to_bronze_ingestion.py.
 
 Deletion suppression: a deletion for a doc_id silver has never known to
 be alive is dropped before being written -- nothing to clean up if
@@ -175,8 +175,15 @@ def main():
     parser.add_argument("--silver-table", required=True)
     parser.add_argument("--source-volume-path", required=True)
     parser.add_argument("--extraction-config-path", required=True)
-    parser.add_argument("--team-metadata-path", required=True)
+    parser.add_argument("--source-metadata-path", required=True)
     parser.add_argument("--checkpoint-location", required=True)
+    # Conservative defaults -- not measured against this workload's real
+    # file-size distribution. bronze_documents' `content` column means
+    # each CDF row carries full file bytes, same memory concern as
+    # Auto Loader's binaryFile reads in bronze -- tune after watching a
+    # real run's memory/time profile, especially at 28K+ files.
+    parser.add_argument("--max-files-per-trigger", type=int, default=500)
+    parser.add_argument("--max-bytes-per-trigger", default="2g")
     args = parser.parse_args()
 
     spark = SparkSession.builder.getOrCreate()
@@ -184,19 +191,21 @@ def main():
     extraction_config = load_extraction_config(args.extraction_config_path)
     extract_udf = _make_extract_udf(extraction_config)
 
-    with open(args.team_metadata_path) as f:
-        team_metadata = yaml.safe_load(f) or {}
+    with open(args.source_metadata_path) as f:
+        source_metadata = yaml.safe_load(f) or {}
     meta = {
-        "department": team_metadata.get("meta_department"),
-        "region": team_metadata.get("meta_region"),
-        "product": team_metadata.get("meta_product"),
+        "department": source_metadata.get("meta_department"),
+        "region": source_metadata.get("meta_region"),
+        "product": source_metadata.get("meta_product"),
     }
 
     bronze_changes = (
         spark.readStream.format("delta")
         .option("readChangeFeed", "true")
+        .option("maxFilesPerTrigger", args.max_files_per_trigger)
+        .option("maxBytesPerTrigger", args.max_bytes_per_trigger)
         .table(args.bronze_table)
-        .filter(F.col("_change_type").isin("insert", "update_postimage") & F.col("is_current"))
+        .filter(F.col("_change_type").isin("insert", "update_postimage") & F.col("valid_to").isNull())
     )
 
     (

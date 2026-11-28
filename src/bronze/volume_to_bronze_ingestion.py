@@ -105,6 +105,15 @@ def main():
     parser.add_argument("--deletion-audit-table", required=True)
     parser.add_argument("--ingestion-scope-config-path", required=True)
     parser.add_argument("--checkpoint-root", required=True)
+    # Conservative defaults, not measured against this workload's real
+    # file-size distribution -- binaryFile loads full file content per
+    # row, so an unbounded batch at scale (e.g. 28K+ files) is a real
+    # memory-pressure risk, not a hypothetical one. Tune after watching
+    # a real run's memory/time profile. The deletion-audit stream below
+    # doesn't need this: those rows are tiny (a path and a timestamp),
+    # not file content.
+    parser.add_argument("--max-files-per-trigger", type=int, default=500)
+    parser.add_argument("--max-bytes-per-trigger", default="2g")
     args = parser.parse_args()
 
     spark = SparkSession.builder.getOrCreate()
@@ -116,6 +125,8 @@ def main():
         .option("cloudFiles.useNotifications", "false")
         .option("cloudFiles.allowOverwrites", "true")
         .option("cloudFiles.schemaLocation", f"{args.checkpoint_root}/captures_schema")
+        .option("cloudFiles.maxFilesPerTrigger", args.max_files_per_trigger)
+        .option("cloudFiles.maxBytesPerTrigger", args.max_bytes_per_trigger)
         .load(args.source_volume_path)
     )
     (

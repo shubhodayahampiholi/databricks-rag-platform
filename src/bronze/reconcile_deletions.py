@@ -50,7 +50,7 @@ def main() -> None:
     # subsequent run.
     active_bronze_paths = (
         spark.table(args.bronze_table)
-        .filter("is_current = true AND is_deleted = false")
+        .filter("valid_to IS NULL AND is_deleted = false")
         .select("source_path")
     )
 

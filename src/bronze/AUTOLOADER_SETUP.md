@@ -50,6 +50,6 @@ az storage account update \
 ## What this doesn't cover
 
 Pipeline-side Autoloader configuration (`cloudFiles.format`,
-checkpoint handling) is defined in `src/bronze/ingest.py` and is unaffected
+checkpoint handling) is defined in `src/bronze/volume_to_bronze_ingestion.py` and is unaffected
 by anything in this file -- this document only covers *how Databricks is
 allowed to see the storage account*, not how Autoloader behaves once it can.

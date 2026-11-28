@@ -31,7 +31,7 @@ def build_deletion_tombstones(audit_df: DataFrame) -> DataFrame:
 
 
 def detect_deleted_paths(current_paths_df: DataFrame, active_bronze_paths_df: DataFrame) -> DataFrame:
-    """Paths bronze currently considers active (is_current = true,
+    """Paths bronze currently considers active (valid_to IS NULL,
     is_deleted = false) but which are no longer present in a fresh
     listing of the volume -- both DataFrames must have a single
     `source_path` column. Already-tombstoned paths are excluded from

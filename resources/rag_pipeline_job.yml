@@ -16,7 +16,7 @@ resources:
             - task_key: create_tables
           environment_key: bronze_env
           spark_python_task:
-            python_file: "../src/bronze/ingest.py"
+            python_file: "../src/bronze/volume_to_bronze_ingestion.py"
             parameters:
               - "--source-volume-path"
               - "/Volumes/${var.team_catalog}/${var.team_schema}/${var.source_volume_name}"
@@ -28,6 +28,14 @@ resources:
               - "${workspace.file_path}/src/bronze/config/ingestion_scope.yml"
               - "--checkpoint-root"
               - "/Volumes/${var.team_catalog}/${var.team_schema}/pipeline_checkpoints/bronze_ingest"
+              # Conservative, unmeasured defaults -- see the script's own
+              # comment. Override here once a real run's memory/time
+              # profile at this volume's actual file-size distribution
+              # (28K+ files) has been observed.
+              - "--max-files-per-trigger"
+              - "500"
+              - "--max-bytes-per-trigger"
+              - "2g"
 
         - task_key: bronze_reconcile_deletions
           depends_on:
@@ -60,10 +68,16 @@ resources:
               - "/Volumes/${var.team_catalog}/${var.team_schema}/${var.source_volume_name}"
               - "--extraction-config-path"
               - "${workspace.file_path}/src/silver/config/extraction.yml"
-              - "--team-metadata-path"
-              - "${workspace.file_path}/src/metadata/config/team_metadata.yml"
+              - "--source-metadata-path"
+              - "${workspace.file_path}/src/metadata/config/source_metadata.yml"
               - "--checkpoint-location"
               - "/Volumes/${var.team_catalog}/${var.team_schema}/pipeline_checkpoints/silver_process"
+              # Same caveat as bronze_ingest above -- bronze_documents'
+              # content column means CDF rows carry full file bytes too.
+              - "--max-files-per-trigger"
+              - "500"
+              - "--max-bytes-per-trigger"
+              - "2g"
 
       environments:
         - environment_key: bronze_env
