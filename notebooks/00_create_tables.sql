@@ -132,6 +132,44 @@ CREATE TABLE IF NOT EXISTS silver_document_extracts (
 
 -- COMMAND ----------
 
+-- One row per retrieval-ready chunk -- built from silver_document_extracts
+-- by src/gold/chunking_pipeline.py. Grain and header content vary by
+-- file_type (see that script and docs/DESIGN.md): pptx chunks by slide
+-- (group_key); pdf/docx chunk by section span, walking real elements
+-- only and starting a new chunk at every real title/section_header,
+-- since a page is pagination, not a semantic boundary for those
+-- formats (confirmed live against real multi-page documents); xlsx/xls
+-- chunk by sheet; plain text is a single group for the whole file.
+-- Deliberately NO resolved_acl_group or any baked-in permission column
+-- -- the access model this platform uses resolves live, at query time
+-- (see the Access/Governance section of docs/DESIGN.md); this table
+-- only carries directory_scope/source_path so that resolution can
+-- happen downstream. Full delete-then-insert per doc_id on every
+-- rebuild, same reasoning as silver_document_extracts -- chunk
+-- membership isn't a stable key across a re-parse.
+CREATE TABLE IF NOT EXISTS gold_document_chunks (
+  chunk_id         STRING,
+  doc_id           STRING,
+  source_path      STRING,
+  file_name        STRING,
+  file_type        STRING,
+  directory_scope  STRING,
+  meta_department  STRING,
+  meta_region      STRING,
+  meta_product     STRING,
+  content_hash     STRING,
+  location_label   STRING,
+  title            STRING,
+  section_header   STRING,
+  part_index       INT,
+  part_count       INT,
+  chunk_text       STRING,
+  token_count_est  INT,
+  created_at       TIMESTAMP
+) USING DELTA;
+
+-- COMMAND ----------
+
 -- Access governance: platform owns this table's existence and schema;
 -- the governance team owns its rows (which groups map to which
 -- volume/directory/file scope). Never written by bronze or silver code.

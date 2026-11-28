@@ -89,6 +89,24 @@ resources:
               - "--parsing-config-path"
               - "${workspace.file_path}/src/silver/config/parsing.yml"
 
+        - task_key: gold_chunking
+          depends_on:
+            - task_key: silver_document_extracts
+          environment_key: gold_env
+          spark_python_task:
+            python_file: "../src/gold/chunking_pipeline.py"
+            parameters:
+              - "--src-root"
+              - "${workspace.file_path}/src"
+              - "--silver-table"
+              - "${var.team_catalog}.${var.team_schema}.silver_documents"
+              - "--extracts-table"
+              - "${var.team_catalog}.${var.team_schema}.silver_document_extracts"
+              - "--gold-table"
+              - "${var.team_catalog}.${var.team_schema}.gold_document_chunks"
+              - "--chunking-config-path"
+              - "${workspace.file_path}/src/gold/config/chunking.yml"
+
       environments:
         - environment_key: bronze_env
           spec:
@@ -106,6 +124,14 @@ resources:
         # file content, no parsing engine -- so none of silver_env's
         # engine dependencies are needed here.
         - environment_key: extracts_env
+          spec:
+            client: "2"
+            dependencies:
+              - pyyaml
+        # Reads only silver_documents + silver_document_extracts -- pure
+        # pandas/Spark text assembly, no raw file content, no parsing
+        # engine, no AI call of any kind.
+        - environment_key: gold_env
           spec:
             client: "2"
             dependencies:

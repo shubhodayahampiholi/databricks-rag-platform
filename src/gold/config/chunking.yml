@@ -1,0 +1,21 @@
+# Per-run processing guardrail, same reasoning as silver's batch_size
+# (src/silver/config/parsing.yml): keeps driver/executor memory flat
+# regardless of how many doc_ids the watermark picks up at once. Not
+# reused from parsing.yml directly -- gold is a separate layer with its
+# own config, same pattern as bronze/silver each having their own.
+batch_size: 200
+
+# Heuristic budget for chunk_text (header + body combined) -- NOT a
+# real tokenizer count. Target embedding model is databricks-gte-large-
+# en, whose real context limit is 512 tokens; ~4 characters/token is
+# the standard English rule of thumb, and budgeting to ~80% of the real
+# limit (410 tokens -> ~1600 characters) absorbs that estimation error
+# cheaply. Deliberately NOT a real tokenizer: an exact-match tokenizer
+# for this specific embedding model needs its vocab/config files,
+# normally fetched from the HuggingFace Hub at runtime -- a network
+# dependency on serverless compute with its own egress controls, the
+# same class of reachability risk already flagged and left unresolved
+# for Azure Document Intelligence. Revisit with a real tokenizer only
+# if actual truncation/rejection from the embedding endpoint is
+# observed in practice, not speculatively.
+max_chunk_chars: 1600

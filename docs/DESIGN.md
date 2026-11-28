@@ -13,27 +13,28 @@ layer:
   Databricks Job, not Lakeflow. See "Why Lakeflow was abandoned" below.
 - **Silver (parsing + extraction): built, verified against a real
   workspace**, including live tests of `ai_parse_document`'s actual
-  output schema and its real rejections (xlsx, plain text), and now a
+  output schema and its real rejections (xlsx, plain text), and a
   second stage, `silver_document_extracts`, that shreds a successful
-  parse into retrieval-ready elements. Chunking/gold is not built, and
-  is the next layer to consume this.
+  parse into retrieval-ready elements.
+- **Gold chunking: built, verified against real multi-slide pptx and
+  real multi-page pdf documents.** `gold_document_chunks` exists, with
+  file_type-selected grain (slide for pptx, section-span for pdf/docx,
+  sheet for xlsx), token-budget-aware splitting, and header
+  re-injection. Embedding is NOT built — no `ai_query` call exists
+  anywhere yet, and this table holds plain text only. See "Gold Layer"
+  below for the built/not-built split within that section specifically.
 - **Access/governance model: redesigned, not yet implemented.** No
   retrieval layer exists yet to apply it. The model below (labels +
   live resolution) replaces the original `resolved_acl_group`-baked-into-
-  gold design entirely — if gold/retrieval get built from the untouched
-  sections further down before this is reconciled, they will conflict.
-- **Gold, Retrieval, Evaluation, Cost Governance: unchanged from the
-  original design, not built, not reconciled against bronze/silver's
-  actual shape.** Treat everything from "Gold Layer" onward as the
-  original aspirational plan, not verified reality. In particular, gold's
-  schema still shows `resolved_acl_group` as a stored column — that
-  directly contradicts the access model in this revision and needs
-  resolving before gold is built, not carried forward as-is.
-- **Chunking of rich elements (charts, tables, figures) now has a real
-  foundation to build from** (`silver_document_extracts`, per-element
-  `content_shape`/`semantic_text`), but the chunk-assembly step itself
-  (grouping elements by slide, attaching page-level context) is not
-  built. See "`silver_document_extracts` — implemented" below.
+  gold design entirely. Already honored by what IS built: the real
+  `gold_document_chunks` schema carries `directory_scope`/`source_path`
+  only, no resolved permission column — the contradiction this bullet
+  used to warn about is resolved for chunking, not just flagged.
+- **Retrieval, Evaluation, Cost Governance: unchanged from the original
+  design, not built, not reconciled against gold's actual shape.** Treat
+  everything from "Embedding — original plan, not built" (inside the
+  Gold Layer section) and everything from "Retrieval and Serving" onward
+  as the original aspirational plan, not verified reality.
 
 ---
 
@@ -808,6 +809,158 @@ silver) before gold is actually built. ***
 
 ## Gold Layer
 
+Split into two concerns, only the first of which is built: **chunking**
+(`silver_document_extracts` + `silver_documents` → `gold_document_chunks`,
+built and verified against real documents) and **embedding** (chunks →
+vectors → a Vector Search index, not built at all yet — no `ai_query`
+embedding call exists anywhere in this codebase, and `gold_document_chunks`
+holds plain text only). Keep that distinction in mind reading this section —
+everything about embedding models, vector index schema, and blue-green
+migration below is still the **original, un-reconciled plan**, not verified
+reality; only the chunking part has actually been built.
+
+### Chunking — built and verified against real documents
+
+`src/gold/chunking_pipeline.py` (a Databricks Job task, `depends_on:
+silver_document_extracts`) + `src/gold/utils/chunking.py` (the actual
+grouping/packing logic). Reads only `silver_document_extracts` and
+`silver_documents` — never bronze, never calls a parsing or embedding
+engine, same "pure reshape, cheap to rebuild" property as the extraction
+stage before it.
+
+**Chunk grain is selected by `file_type`, not by `group_key` or
+`parsing_method_used`** — `ai_parse_document` alone covers both pptx and
+pdf/docx, and neither of those two columns can tell them apart on its own:
+
+- **pptx/ppt**: one chunk-candidate per `group_key` (slide). `"body"`-role
+  rows (ordered by `position`) form the content; the slide's `title`/
+  `section_header` row — real or carried-forward, both valid here, since
+  carry-forward exists specifically to make every slide's header available
+  without a cross-slide lookup — becomes the header.
+- **pdf/docx**: a page is pagination, not a semantic boundary — confirmed
+  live against real multi-page documents (see Silver Layer above). Chunk
+  boundaries are found by walking **real** elements only (`element_id IS
+  NOT NULL` — carry-forward rows are skipped; they answer "what's this
+  page's header," not "where do sections start") in `position` order,
+  starting a new chunk-candidate at every real `title`/`section_header`
+  regardless of which `group_key` it falls in. **Verified on a real
+  9-page offer letter**: "TERMINATION OF EMPLOYMENT" correctly spans pages
+  1 through 3 as one logical unit (split into 4 sub-chunks purely by token
+  budget, each carrying the same header) — exactly the behavior that
+  justified not chunking pdf/docx by page in the first place.
+- **xlsx/xls**: one chunk-candidate per `group_key` (sheet name). No
+  title/section_header concept exists for this engine.
+- **everything else (plain text)**: a single chunk-candidate for the whole
+  document — `custom_parsing`'s text handler produces exactly one section,
+  so there's nothing to group by.
+
+**Token budget**: a heuristic (`len(text) // 4`, the standard English
+characters-per-token rule of thumb), not a real tokenizer — deliberately.
+An exact-match tokenizer for the target embedding model
+(`databricks-gte-large-en`) needs that model's specific vocab/config files,
+normally fetched from the HuggingFace Hub at runtime: a network dependency
+on serverless compute with its own egress controls, the same class of
+reachability risk already flagged and left unresolved for Azure Document
+Intelligence. `max_chunk_chars` (`src/gold/config/chunking.yml`, default
+1600 — ~80% of gte-large-en's real 512-token limit, leaving margin for the
+estimate's error) is budgeted for `chunk_text` as a whole (header + body),
+not body alone. Revisit with a real tokenizer only if actual truncation or
+rejection from the embedding endpoint is observed in practice, not
+speculatively — verified live so far: no chunk in the current corpus
+exceeds the budget (max observed 400 of a 410-token target).
+
+**Splitting, when a chunk-candidate is oversized**: body elements are
+packed greedily in `position` order until the next one would exceed the
+budget, never splitting *inside* one element's `semantic_text` — a table
+is never cut mid-row. Each resulting sub-chunk (`part_index`/`part_count`)
+gets the full header re-injected, verified identical across every part of
+a real 7-way split. The one edge case needing a second-level fallback: if
+a *single* element's `semantic_text` alone exceeds the budget (confirmed
+live — a figure's OCR description was degenerate, repeated text with no
+paragraph breaks at all), it's split on paragraph boundaries first, and
+only hard-sliced at a raw character boundary as a last resort when even
+one paragraph is still too long. That hard-slice path was actually
+exercised live, not just theoretical, on that real degenerate case.
+
+**Header format**, consistent across every chunk and every sub-chunk of a
+split (fixed labeled lines, always present even when empty — deliberately
+borrowed from `ai_prep_search`'s pattern without taking on its beta
+dependency, see project history):
+```
+Document: {file_name}
+Location: {location_label}
+Title: {title or empty}
+Section: {section_header or empty}
+---
+{body text}
+```
+`location_label` adapts per file_type: `"Slide 3"` (pptx), `"Page 4"` or
+`"Page 1-3"` for a section spanning multiple pages (pdf/docx), `"Sheet:
+Q3 Data"` (xlsx), empty (plain text).
+
+**Known, accepted characteristic, not solved**: a pdf/docx with several
+real section headers in rapid succession and little/no body between them
+(confirmed live — "Appendix 1", "Appendix 2", "Appendix 3" back-to-back
+on one page of the real offer letter) produces several small, header-only
+chunks. Harmless (a query matching that header text still finds it) but
+not optimal — merging tiny adjacent sections is a possible future
+refinement, not built.
+
+**Incrementality**: candidates are distinct `doc_id`s from
+`silver_document_extracts` with `extracted_at > watermark` (watermark =
+`MAX(created_at)` in `gold_document_chunks`) — no additional status filter
+needed, since by the time a `doc_id` reaches the extracts table it has
+already been filtered to `parse_status == "success"` upstream; a `doc_id`
+with zero current extract rows (failed, deleted, never succeeded) simply
+never appears here and correctly ends up with zero gold chunks after the
+delete-then-rebuild below. Full delete-then-insert per `doc_id`, never a
+`MERGE` — chunk membership isn't a stable key across a re-parse any more
+than `element_id` is. Same `batch_size`-driven chunking as every earlier
+stage (`src/gold/config/chunking.yml` — gold's own config, not reused from
+silver's `parsing.yml`, same pattern as every layer having its own).
+
+**Implementation note**: the actual grouping/packing (`utils/chunking.py`)
+runs via `groupBy("doc_id").applyInPandas(...)`, not a driver-side Python
+loop — chunk assembly is inherently a sequential, stateful walk (pack
+elements, decide boundaries), not expressible as plain Spark column
+expressions, but still needs to parallelize across however many documents
+are in a batch rather than serialize through the driver.
+
+### Gold table schema (`gold_document_chunks`)
+
+```
+chunk_id         string    -- doc_id + slug(location_label) + part_index
+doc_id           string
+source_path      string    -- carried forward, avoids a join for citation
+file_name        string
+file_type        string
+directory_scope  string    -- see Access model below -- NOT a resolved permission
+meta_department  string
+meta_region      string
+meta_product     string
+content_hash     string
+location_label   string    -- "Slide 3" | "Page 1-3" | "Sheet: Q3 Data" | ""
+title            string    -- nullable
+section_header   string    -- nullable
+part_index       int
+part_count       int
+chunk_text       string    -- the embeddable payload: header + body
+token_count_est  int       -- heuristic, not a real tokenizer count
+created_at       timestamp -- also the watermark column
+```
+
+Deliberately **no `resolved_acl_group`** or any baked-in permission
+column — the original design's gold schema had one, and it directly
+contradicted the redesigned access model (labels + live resolution, see
+below). This table only carries `directory_scope`/`source_path` so that
+resolution can happen downstream, at query time, never baked in here.
+
+### Embedding — original plan, not built, not reconciled
+
+Everything below is unchanged from the original design and has **not**
+been verified against `gold_document_chunks`' actual shape. Treat it as
+the aspirational next step, not current reality.
+
 ### Embedding model selection
 
 ```yaml
@@ -826,83 +979,30 @@ model is a **migration**, not a config edit — it requires either a full
 re-embedding backfill or a parallel index cutover, and should go through the
 same reviewed deployment path as any production change.
 
-### Gold table schema
+**Key rationale, still to be validated against the real chunking output above:**
 
-```
-chunk_id                 string    -- PK; required by Vector Search
-chunk_text                string
-embedding_vector           array<float>  -- dimensionality fixed by embedding_model
-embedding_model             string       -- critical during a migration
-embedded_at                  timestamp
-
-source_path                  string    -- carried forward, avoids a join for citation
-file_name                     string
-content_hash                  string    -- traceability back to silver/bronze
-section_heading                string    -- nullable
-
-resolved_acl_group             string   -- SEE WARNING ABOVE: this contradicts
-                                              the redesigned access model and
-                                              needs replacing with directory_scope/
-                                              source_path before this is built
-chunking_method_used            string    -- carried forward, useful for debugging
-extraction_method_used          string
-```
-
-**Key rationale:**
-
-- **Only truly active chunks belong in gold — no soft-delete flag here.**
-  When a chunk becomes orphaned (per the silver invalidation rule), it must be
-  a genuine `DELETE` against this table, not a flag. **Databricks Vector
-  Search's Delta Sync Index automatically propagates deletes from its source
-  Delta table into the live index** — this is the actual, native mechanism
-  that solves "vector database cleanup," widely regarded as one of the
-  hardest parts of running a RAG system. A lingering soft-deleted row would
-  still be a live, searchable vector in the index — the exact problem this
-  design is meant to prevent.
+- **Only truly active chunks belong in the embedded table — no soft-delete
+  flag.** When a chunk becomes orphaned, it must be a genuine `DELETE`, not
+  a flag. **Databricks Vector Search's Delta Sync Index automatically
+  propagates deletes from its source Delta table into the live index** —
+  the actual, native mechanism for "vector database cleanup," widely
+  regarded as one of the hardest parts of running a RAG system. A
+  lingering soft-deleted row would still be a live, searchable vector in
+  the index — the exact problem this design is meant to prevent. This
+  already works in gold's favor today: `chunking_pipeline.py`'s
+  delete-then-rebuild means `gold_document_chunks` itself never carries a
+  stale row either.
 - **Vector index config is thin by design**: only `chunk_id` (primary key)
-  and `embedding_vector` (vector source) need declaring; every other gold
-  column becomes automatically available as filterable/returnable metadata.
-  The governance work is already done by the time gold exists; the index
-  just serves it — though which column(s) carry that governance signal
-  needs updating per the warning above.
+  and an `embedding_vector` column (not yet added) need declaring; every
+  other gold column becomes automatically available as filterable/
+  returnable metadata for free.
 - **Index scoping is per-team, not a preference — it's forced.** A vector
-  index has one fixed dimensionality tied to one embedding model. Once a team
-  can choose its own model, per-team indexing is the necessary consequence,
-  not a separate design choice.
-- **Embedding-model migration = blue-green, not dual-write.** A single table
-  can't hold two models' vectors for one `chunk_id` under one primary key.
-  Migration means standing up a second gold table + index, re-running
-  embedding only (silver's chunk content is reused untouched — zero
-  re-extraction, zero re-chunking), validating via the MLflow eval harness,
-  then cutting the application over and decommissioning the old index.
-  Real complexity here is cost (running two indexes during validation) and
-  operational discipline (a real production observation window before
-  decommissioning), not new algorithmic logic.
-
-### Chunking (not built; strategy choice unaffected by the extraction rework above, but INPUT shape is)
-
-Same two-tier default/override shape as extraction. Approved strategies:
-fixed-size w/ overlap, recursive/structure-aware, semantic
-(embedding-similarity boundary detection), table-aware/row-based (for
-XLSX), heading-hierarchy split (for DOCX/structured PDFs). **This was
-designed assuming silver hands chunking a flat `sections` array per
-document.** Once the chart/figure extraction-quality problem above is
-resolved (likely via `silver_document_extracts`, one row per element),
-chunking's actual input shape will be richer than this section assumed —
-revisit this section together with that work, not independently.
-
-```yaml
-chunking:
-  defaults:
-    pdf:  { method: "recursive_structure_aware", chunk_size: 512, overlap: 50 }
-    docx: { method: "heading_hierarchy_split", chunk_size: 512, overlap: 50 }
-    xlsx: { method: "table_aware_row_based", chunk_size: null }
-  overrides:
-    - path_prefix: "contracts_scanned/"
-      method: "semantic_split"
-      chunk_size: 256
-      overlap: 25
-```
+  index has one fixed dimensionality tied to one embedding model.
+- **Embedding-model migration = blue-green, not dual-write.** A single
+  table can't hold two models' vectors for one `chunk_id`. Migration means
+  standing up a second gold table + index, re-running embedding only
+  (`gold_document_chunks`' chunk text is reused untouched — zero
+  re-extraction, zero re-chunking), validating, then cutting over.
 
 ---
 

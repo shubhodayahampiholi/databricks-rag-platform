@@ -32,13 +32,14 @@ un-reconciled plan.
 │   │                           computation (not owned by bronze or silver)
 │   ├── metadata/           # config/source_metadata.yml -- per-team retrieval
 │   │                           facets, manual, not security-relevant
-│   └── gold/                # not yet rebuilt -- original code, untouched
-│   │                           (the old chunking_pipeline.py/chunking_config.py
+│   └── gold/                # chunking_pipeline.py (chunking only -- no embedding
+│   │                           step exists yet), utils/chunking.py, config/
+│   │                           (the old embedding_pipeline.py/create_index.py
 │   │                           cluster was dead Lakeflow-era code, removed)
 ├── resources/               # rag_pipeline_job.yml -- one Databricks Job:
 │   │                           create_tables -> bronze_ingest ->
 │   │                           reconcile_deletions -> silver_process ->
-│   │                           silver_document_extracts
+│   │                           silver_document_extracts -> gold_chunking
 ├── config/unitycatalog.yml  # per-team bundle variables (catalog/schema/volume)
 └── databricks.yml           # root bundle definition
 ```
@@ -51,8 +52,7 @@ section reflects what was actually provisioned.
 
 ## Status
 
-See `docs/DESIGN.md`'s "Status, read this first" section — bronze and
-silver's extraction are built and verified; chunking, gold, retrieval, and
-evaluation are not yet built, and a real open problem (chart/figure
-extraction quality) is actively being investigated before silver is
-considered finished.
+See `docs/DESIGN.md`'s "Status, read this first" section — bronze, silver
+(parsing + extraction), and gold's chunking step are built and verified
+against real documents. Embedding, retrieval, and evaluation are not yet
+built.
