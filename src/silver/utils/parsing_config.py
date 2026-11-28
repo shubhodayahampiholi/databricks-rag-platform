@@ -1,8 +1,8 @@
 """
-Extraction method resolution: given a file's source_path and detected
-file_type, determines which extraction method should be applied.
+Parsing method resolution: given a file's source_path and detected
+file_type, determines which parsing method should be applied.
 
-Resolution order (see docs/DESIGN.md, Silver Layer, Extraction):
+Resolution order (see docs/DESIGN.md, Silver Layer, Parsing):
   1. Path-prefix override, if one matches both file_type and path.
   2. File-type default, if no override matches.
   3. No rule matched -- a genuinely unsupported combination.
@@ -13,7 +13,7 @@ import yaml
 
 
 @dataclass
-class ExtractionDecision:
+class ParsingDecision:
     method: Optional[str]
     on_failure: Optional[str]
     matched_rule: str  # "override" | "default" | "none"
@@ -32,40 +32,40 @@ def _path_matches_prefix(source_path: str, prefix: str) -> bool:
     return anchored in source_path
 
 
-def resolve_extraction_method(
+def resolve_parsing_method(
     source_path: str, file_type: str, config: dict
-) -> ExtractionDecision:
+) -> ParsingDecision:
     """
-    Resolves which extraction method applies to a given file, following
+    Resolves which parsing method applies to a given file, following
     the two-tier default/override design: a team with no overrides gets
     correct behavior from defaults alone; a team with specific needs can
     scope an override to a path and file_type without affecting anything
     else in their corpus.
     """
-    extraction_config = config.get("extraction", {})
-    overrides = extraction_config.get("overrides", [])
+    parsing_config = config.get("parsing", {})
+    overrides = parsing_config.get("overrides", [])
 
     for rule in overrides:
         rule_file_type = rule.get("file_type")
         rule_prefix = rule.get("path_prefix", "")
         if rule_file_type == file_type and _path_matches_prefix(source_path, rule_prefix):
-            return ExtractionDecision(
+            return ParsingDecision(
                 method=rule["method"],
                 on_failure=rule.get("on_failure", "atomic"),
                 matched_rule="override",
             )
 
-    defaults = extraction_config.get("defaults", {})
+    defaults = parsing_config.get("defaults", {})
     if file_type in defaults:
-        return ExtractionDecision(
+        return ParsingDecision(
             method=defaults[file_type],
             on_failure="atomic",  # atomic is the platform default; partial is opt-in only
             matched_rule="default",
         )
 
-    return ExtractionDecision(method=None, on_failure=None, matched_rule="none")
+    return ParsingDecision(method=None, on_failure=None, matched_rule="none")
 
 
-def load_extraction_config(config_path: str) -> dict:
+def load_parsing_config(config_path: str) -> dict:
     with open(config_path) as f:
         return yaml.safe_load(f)

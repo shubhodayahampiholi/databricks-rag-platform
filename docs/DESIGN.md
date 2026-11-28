@@ -11,9 +11,12 @@ layer:
 
 - **Bronze: built, verified against a real workspace.** Plain Delta table +
   Databricks Job, not Lakeflow. See "Why Lakeflow was abandoned" below.
-- **Silver (extraction): built, verified against a real workspace**,
-  including live tests of `ai_parse_document`'s actual output schema and
-  its real rejections (xlsx, plain text). Chunking is not built.
+- **Silver (parsing + extraction): built, verified against a real
+  workspace**, including live tests of `ai_parse_document`'s actual
+  output schema and its real rejections (xlsx, plain text), and now a
+  second stage, `silver_document_extracts`, that shreds a successful
+  parse into retrieval-ready elements. Chunking/gold is not built, and
+  is the next layer to consume this.
 - **Access/governance model: redesigned, not yet implemented.** No
   retrieval layer exists yet to apply it. The model below (labels +
   live resolution) replaces the original `resolved_acl_group`-baked-into-
@@ -26,9 +29,11 @@ layer:
   schema still shows `resolved_acl_group` as a stored column — that
   directly contradicts the access model in this revision and needs
   resolving before gold is built, not carried forward as-is.
-- **Chunking of rich elements (charts, tables, figures) is an open,
-  actively-being-investigated problem**, not yet designed. See
-  "Open problem: chart/figure extraction quality" below.
+- **Chunking of rich elements (charts, tables, figures) now has a real
+  foundation to build from** (`silver_document_extracts`, per-element
+  `content_shape`/`semantic_text`), but the chunk-assembly step itself
+  (grouping elements by slide, attaching page-level context) is not
+  built. See "`silver_document_extracts` — implemented" below.
 
 ---
 
@@ -148,7 +153,7 @@ bytes are, since it's pure string matching, never a parse attempt.
 Supported types today: `pdf`, `txt` → `text`, `docx`, `pptx`, `xlsx`,
 `xls`. **`.ppt` (legacy PowerPoint) is not yet recognized** — confirmed
 live that `ai_parse_document` accepts it fine; adding it is a known,
-small follow-up (a regex entry plus an `extraction.yml` default), not yet
+small follow-up (a regex entry plus a `parsing.yml` default), not yet
 done.
 
 A team can restrict bronze's own capture to a subset of these types via
@@ -227,9 +232,24 @@ manual step, not part of the repeatable bootstrap.
 
 ## Silver Layer
 
-### What it is now
+Two pipelines now, not one — "parsing" and "extraction" are deliberately
+different words for different stages, not interchangeable:
 
-`src/silver/extraction_pipeline.py`, a Databricks Job task. Reads bronze
+- **Parsing** (`src/silver/parsing_pipeline.py`): bronze → `silver_documents`.
+  Runs one of three engines against raw file content to get `full_text`/
+  `sections`/`raw_parsed_data` out of it.
+- **Extraction** (`src/silver/document_extracts_pipeline.py`):
+  `silver_documents` → `silver_document_extracts`. Shreds a successful
+  parse's output into retrieval-ready elements. Reads ONLY
+  `silver_documents` — never bronze, never calls an engine.
+
+Splitting these into two words (and two job tasks) only happened once
+the second stage actually got built — see `silver_document_extracts`
+below for why that split matters, not just for naming tidiness.
+
+### What parsing is now
+
+`src/silver/parsing_pipeline.py`, a Databricks Job task. Reads bronze
 as a **plain batch query** filtered by a watermark
 (`ingestion_timestamp > MAX(parsed_at)` already in silver) — not a
 streaming read, and not Change Data Feed either, despite CDF having
@@ -247,11 +267,25 @@ bronze. No checkpoint volume path exists for silver at all now.
 `silver_extraction_failures` → `silver_parse_failures`) — "parsing" is
 the more accurate term for what these three engines actually do, and
 the rename was applied everywhere at once rather than left half-migrated.
+This was later carried further, once `silver_document_extracts` existed
+and "extraction" became a real, different concept: the orchestrator file
+and its config were renamed too (`extraction_pipeline.py` →
+`parsing_pipeline.py`, `extraction.yml` → `parsing.yml`,
+`extraction_config.py` → `parsing_config.py`), along with the three
+engine modules (`extraction_ai_parse_document.py` →
+`parsing_ai_parse_document.py`, `custom_extraction.py` →
+`custom_parsing.py` — including the method-name string itself,
+`"custom_extraction"` → `"custom_parsing"`, wherever it's configured or
+stored — `extraction_document_intelligence.py` →
+`parsing_document_intelligence.py`) and their shared dataclasses
+(`ExtractionResult`/`ExtractionSection` → `ParsingResult`/`ParsingSection`).
+`azure_document_intelligence` keeps its name — it never contained
+"extraction" to begin with.
 
 ### Batching and oversized-file guardrails
 
 Two guardrails exist from the start, not added after a real 28K-file run
-exposed a problem — both driven by `src/silver/config/extraction.yml`,
+exposed a problem — both driven by `src/silver/config/parsing.yml`,
 not CLI args, since they're per-team tuning, not pipeline wiring:
 
 - **`batch_size` (default 200)**: candidate `doc_id`s for a run are
@@ -287,11 +321,11 @@ reset by a full-refresh-equivalent before the file was ever captured
 alive), silver correctly produces no row for it at all, rather than a
 spurious "deleted" entry for something it never had.
 
-### Extraction engines — three, not a library per file type
+### Parsing engines — three, not a library per file type
 
 The original design used `pymupdf`/`python-docx`/`openpyxl` per file
 type. That's gone, replaced by three engines, chosen per team/path via
-`src/silver/config/extraction.yml`'s existing two-tier default/override
+`src/silver/config/parsing.yml`'s existing two-tier default/override
 shape (unchanged mechanism from the original design — only the method
 *names* changed):
 
@@ -303,18 +337,18 @@ shape (unchanged mechanism from the original design — only the method
   file format: xlsx"). It's a **SQL function, not a Python library** — it
   cannot be called from inside a per-row UDF the way the other two can;
   it's applied as a DataFrame-level SQL expression
-  (`src/silver/utils/extraction_ai_parse_document.py`) to its own row
+  (`src/silver/utils/parsing_ai_parse_document.py`) to its own row
   subset, with the dataframe split by resolved method before any engine
   runs.
 - **`azure_document_intelligence`** (Azure-native, the team-configurable
   alternative for the same file types — a regulatory/compliance
-  requirement in some regions, an extraction-quality preference in
+  requirement in some regions, a parsing-quality preference in
   others; this is the "end teams have flexibility" requirement, expressed
   through the same override mechanism already built for path-prefix
-  extraction rules). **Currently a documented TODO, not exercised** — no
+  parsing rules). **Currently a documented TODO, not exercised** — no
   credentials exist in the verified workspace, explicitly out of scope
   for now.
-- **`custom_extraction`** (`src/silver/utils/custom_extraction.py`) — a
+- **`custom_parsing`** (`src/silver/utils/custom_parsing.py`) — a
   narrow, explicit exception, scoped only to `xlsx`/`xls`/`text`: the
   formats neither native service covers at all (confirmed for
   `ai_parse_document`; believed but unverified for Document
@@ -335,7 +369,7 @@ over rendered slide canvas; speaker notes live in a separate OOXML part
 it never touches, regardless of which engine handles the slide body.
 **Agreed, not yet implemented**: a `python-pptx`-based notes extractor
 runs *alongside* whichever engine is chosen for the slide body (not
-instead of it, and not as a fourth engine choice in `extraction.yml` —
+instead of it, and not as a fourth engine choice in `parsing.yml` —
 every `.pptx`/`.ppt` file needs both). Also flagged, not yet decided:
 speaker notes are presenter-only commentary, sometimes explicitly not
 meant for whoever the slide was shown to, and the platform has no
@@ -343,21 +377,21 @@ sub-document ACL granularity — indexing a note with the same visibility
 as the slide body it annotates is a conscious decision to make, not a
 default to fall into.
 
-### Cross-run extraction reuse
+### Cross-run parsing reuse
 
-New content is checked against silver's own prior **successful**
-extractions by `content_hash` before any engine runs — a rename or a full
-path move produces the same hash, so both are covered, not a narrower
-"filename changed" special case. This is the optimization Lakeflow's
+New content is checked against silver's own prior **successful** parses
+by `content_hash` before any engine runs — a rename or a full path move
+produces the same hash, so both are covered, not a narrower "filename
+changed" special case. This is the optimization Lakeflow's
 self-reference restriction blocked entirely; off that framework, it's a
 plain batch read of `silver_documents` plus an anti-join. Deliberately
 excludes prior **failures** from being reused — a transient failure (an
 API timeout, say) must still get a fresh attempt on the next run, not be
-stuck forever; only "no successful extraction exists yet" triggers a real
+stuck forever; only "no successful parse exists yet" triggers a real
 engine call. Where more than one success exists for the same hash
-(re-extracted under a different engine over time), the most recent wins
-— `raw_parsed_data` is carried forward with it, not nulled out, since a
-reused extraction is the same `ai_parse_document` output as before.
+(re-parsed under a different engine over time), the most recent wins —
+`raw_parsed_data` is carried forward with it, not nulled out, since a
+reused parse is the same `ai_parse_document` output as before.
 
 ### Silver table schema (`silver_documents`)
 
@@ -400,29 +434,28 @@ append-only and keeps every past non-success outcome even after a later
 run supersedes it.
 
 **`raw_parsed_data` preserves `ai_parse_document`'s full `VARIANT`
-response verbatim** — this closes one of the two items that were
-"agreed in principle, not implemented" below (the second, splitting into
-`silver_document_extracts`, is still open). It's a paid, per-document
-call; preserving the raw structure means `full_text`/`sections` can be
-re-derived later — e.g. once figure-element handling is redesigned —
-without re-paying for extraction. NULL for `azure_document_intelligence`
-and `custom_extraction`, which never produce a `VARIANT` at all; NULL
-for `SKIPPED_MAX_SIZE` and skipped (deleted/out-of-scope) rows, which
-never reach an engine.
+response verbatim.** It's a paid, per-document call; preserving the raw
+structure means `full_text`/`sections` — and, properly,
+`silver_document_extracts` below — can be derived later without
+re-paying for parsing. NULL for `azure_document_intelligence` and
+`custom_parsing`, which never produce a `VARIANT` at all; NULL for
+`SKIPPED_MAX_SIZE` and skipped (deleted/out-of-scope) rows, which never
+reach an engine.
 
 **`full_text`/`sections` are kept on this table only until
-`silver_document_extracts` exists — not a permanent part of the
-schema.** They're genuinely needed today: for `custom_extraction` and
-`azure_document_intelligence` there's no raw blob equivalent to
-`raw_parsed_data`, so these columns are the *only* captured output for
-those engines; dropping them now would make that content unrecoverable
-without re-running extraction. For `ai_parse_document` rows they're
-already redundant in principle with `raw_parsed_data` (same information,
-pre-interpreted by the known-flawed uniform-`content` logic below).
-Once `silver_document_extracts` exists and holds the interpreted content
-for every engine at element grain, these two columns become redundant
-for all three engines and should be dropped from `silver_documents` as
-part of that change — not before, since nothing would replace them yet.
+`silver_document_extracts` fully takes over — not a permanent part of
+the schema, and now that the extracts table exists (below), this is
+closer than it was.** They're still needed today: for `custom_parsing`
+and `azure_document_intelligence` there's no raw blob equivalent to
+`raw_parsed_data`, so these columns remain the *only* captured output
+for those engines, and nothing downstream reads from
+`silver_document_extracts` yet (no chunking/gold layer exists). For
+`ai_parse_document` rows they're already redundant with
+`raw_parsed_data` (same information, pre-interpreted by the
+known-flawed uniform-`content` logic below) — `silver_document_extracts`
+is the correct replacement. Drop these two columns from
+`silver_documents` once a real consumer reads from
+`silver_document_extracts` instead, not before.
 
 ### Parse failures (`silver_parse_failures`)
 
@@ -452,14 +485,14 @@ error_message            string
 parsed_at                 timestamp
 ```
 
-### Open problem: chart/figure extraction quality — investigated live against 8 real chart decks, not yet implemented
+### Chart/figure extraction quality — investigated live against 8 real chart decks, drove the extraction design below
 
 `ai_parse_document`'s output includes element `type`s beyond plain text:
-`title`, `text`, `section_header`, `page_footer`, `table`, `figure`. The
-current implementation (`extraction_ai_parse_document.py`) still
-concatenates every element's `content` uniformly into `full_text` and
-ignores `description` entirely — unchanged from before, deliberately,
-pending the findings below being turned into a real design.
+`title`, `text`, `section_header`, `page_footer`, `table`, `figure`.
+`parsing_ai_parse_document.py` still concatenates every element's
+`content` uniformly into `full_text` and ignores `description` entirely
+— deliberately unchanged; that per-shape handling now lives in
+`silver_document_extracts` instead (below), not duplicated here.
 
 **Live investigation against 8 real chart-heavy `.pptx` files** (pie,
 line, bar, thermometer, world-map, and four doughnut variants) found
@@ -479,59 +512,131 @@ assumed:
    image-OCR garbage.
 
 Confidence correlates with reliability (the `"..."`/garbage cases cluster
-low, clean JSON/empty-with-good-description cases sit at 0.9+) — a
-signal worth keeping per-element, not yet acted on.
+low, clean JSON/empty-with-good-description cases sit at 0.9+) — stored
+per-element on `silver_document_extracts.confidence`, not yet acted on
+beyond that.
 
 **Some chart-like values never get wrapped in a `figure` at all** — one
 doughnut template decomposed entirely into scattered `section_header`/
 `text` elements with bare percentage strings, no `figure` element
 anywhere. A rule that only looks at `figure` elements for "chart data"
-would miss this; see the slide-grain chunking decision below for why
-this stops being a problem once chunking isn't element-grain.
+would miss this; slide-grain grouping (below) is what recovers it —
+plain `text` elements land in the same `group_key` as the figure they're
+actually describing, even with no `figure` wrapper linking them
+structurally.
 
 **`page_footer` is NOT noise to drop** — reversed from an earlier,
 wrong assumption. The 8 test files happened to carry template boilerplate
 in their footers, but in real decks a footer is often genuine, low-
 cardinality context (document title, classification) that should be
 **attached to every chunk built from that page, not concatenated into
-`full_text` as prose and not dropped**. Treat `page_footer` (and any
-slide/page-level header) as page-level context metadata, a different
-role from body content entirely.
+body text as prose and not dropped**. `silver_document_extracts.element_role`
+operationalizes this: `page_footer` elements get `"page_context"`, not
+`"body"` — a different role, not a different content type whoever reads
+this table has to rediscover on their own.
 
-**Decision: chunk `.pptx`/`.ppt` by slide (`page_id`), not a sliding
-window.** Everything relevant to one chart or figure is reliably on the
-same slide — grouping by `page_id` recovers the association lost when a
-chart decomposes into unwrapped `text`/`section_header` elements (above),
-and gives a natural place to attach page-level context (footer, and
-speaker notes once that extractor exists — see Extraction engines above)
-to every chunk from that slide. **Not yet implemented** — this is a
-chunking/assembly decision for whichever layer builds retrieval units
-(see `silver_document_extracts` below), not something `silver_documents`
-itself does.
+### `silver_document_extracts` — implemented
 
-**Two further architectural decisions, one now done, one still open:**
+One row per **element**, not per document, shredded from
+`silver_documents`' already-parsed output. `src/silver/document_extracts_pipeline.py`
+(a separate job task, `depends_on: silver_process`) +
+`src/silver/utils/document_extracts.py` (the shredding/classification
+logic itself). Reads ONLY `silver_documents` — never bronze, never
+calls a parsing engine — which is the entire point of having preserved
+`raw_parsed_data`: this step can be rewritten and rerun anytime the
+rules below improve, without re-paying for `ai_parse_document`.
 
-1. ~~Preserve the raw `ai_parse_document` VARIANT verbatim~~ — **DONE**:
-   `silver_documents.raw_parsed_data` (see schema above), verified live.
-2. **Split `silver_documents` into two tables** — a narrower
-   `silver_documents` holding identity/lifecycle/scope/metadata plus
-   which engine ran, whether it succeeded, and the raw output verbatim
-   (as it does today); and a new `silver_document_extracts` (one row per
-   *element*, not per document) holding the interpreted, retrieval-ready
-   representation — where every chart/table/figure judgment call above
-   lives, rebuildable from the stored `raw_parsed_data` for free, without
-   re-paying for extraction. **This is the next piece of work.** Element
-   `id`s are assigned per-parse by `ai_parse_document` and are NOT stable
-   across a re-extraction of a new file version — a `MERGE` keyed on
-   `(doc_id, element_id)` would orphan rows when a deck's element count
-   shrinks between versions, so updates to this table must be a full
-   delete-then-insert per `doc_id`, not an incremental merge at element
-   grain. This generalizes bronze/silver's own "capture everything, judge
-   nothing, defer interpretation" split one layer deeper, applied to
-   extraction's own output.
+```
+extract_id           string    -- doc_id || '_' || element_id, surrogate key
+doc_id               string    -- FK to silver_documents
+content_hash         string
+parsing_method_used  string    -- denormalized, avoids a join on every read
+group_key            string    -- the natural grouping/chunking unit: ai_parse_document's
+                                --   page_id as a string (pdf/docx/pptx), sheet name
+                                --   (custom_parsing xlsx/xls), NULL otherwise. Generic
+                                --   across engines by design, not pptx/pdf-specific.
+element_id           int       -- id WITHIN THIS PARSE ONLY -- NOT stable across
+                                --   re-parses, never a merge key (see below)
+position             int       -- reading-order position within group_key
+element_type         string    -- "title"|"text"|"section_header"|"page_footer"|"table"|
+                                --   "figure" (ai_parse_document); "row" (custom_parsing);
+                                --   "page_text" (azure_document_intelligence)
+element_role         string    -- "body" | "page_context" (page_footer -> page_context;
+                                --   speaker notes will too, once that extractor exists)
+raw_content          string    -- verbatim `content`, unmodified
+description          string    -- verbatim `description`, NULL where not applicable
+confidence           double    -- NULL for engines that don't report one
+content_shape        string    -- "text" | "structured_json" | "empty" | "plain_text" |
+                                --   "placeholder_ellipsis"
+semantic_text        string    -- the derived, retrieval-ready text for THIS element
+extracted_at         timestamp -- deliberately NOT "parsed_at" -- a different pipeline stage
+```
 
-Do not build `silver_document_extracts` without re-reading this section
-for the latest status.
+**`content_shape`/`semantic_text` are a per-element judgment call, not
+cross-element assembly** — deciding how to represent one element
+faithfully stays silver's job (same category as choosing which engine
+to run); deciding how elements *group into a retrieval chunk* (slide
+assembly, attaching `page_context` rows to every chunk from that slide)
+is explicitly NOT done here — that's for whichever layer builds
+chunking/gold, reading this table. The rules themselves, from the
+investigation above: non-`figure` elements are always `"text"` with
+`semantic_text = raw_content` (no shape ambiguity was ever observed
+outside `figure`); `figure` with empty/`"..."` content uses `description`
+alone; `figure` starting with `{` is `"structured_json"` — `description`
+plus a flattened rendering of the parsed values (`_flatten_structured_json`
+in `document_extracts.py`, a small deterministic Python transform, same
+category of Python use as `custom_parsing`'s spreadsheet reads — not an
+engine call); anything else is `"plain_text"` — `description` and
+`raw_content` concatenated.
+
+**Incrementality** — candidates are `silver_documents` rows with
+`parsed_at > watermark` (watermark = `MAX(extracted_at)` in
+`silver_document_extracts`), **deliberately NOT filtered to
+`parse_status == "success"` at the candidate-selection stage** — that
+filter applies later, at the insert decision only. The reason: this
+query answers "which `doc_id`s changed state since last run," not
+"which succeeded." A `doc_id` that goes success → failed (same path
+re-parsed, now corrupt) or success → deleted needs its now-stale
+extract rows from the earlier successful parse removed — and because
+`silver_documents` is current-state-only (SCD1), that transition is
+only visible by comparing timestamps, never by filtering on the
+*current* status. Narrowing the candidate query to `success` only would
+mean such a `doc_id` is never selected again, and its now-wrong rows
+would never be cleaned up. So, per candidate `doc_id`: delete its
+existing extract rows unconditionally, first; then insert a fresh set
+only if `parse_status == "success"` (checked here, not above) — one
+condition, not an "or" with `is_deleted = false`, since a deleted or
+out-of-scope row never has `parse_status = "success"` in the first
+place (`parsing_pipeline.py` sets it to `NULL` for those).
+
+**Why delete-then-insert, never a `MERGE`**: `element_id` is assigned
+per-parse by `ai_parse_document` and is NOT a stable key across a
+re-parse of a new file version — a keyed `MERGE` would orphan rows when
+an element count shrinks between versions. Same `batch_size`-driven
+chunking as `parsing_pipeline.py` (reusing `config/parsing.yml`'s
+setting, since it's a generic per-run memory guardrail, not
+engine-specific).
+
+**Shredding per engine**: `ai_parse_document` rows use native
+`posexplode()` over `raw_parsed_data:document:elements` (SQL-native
+VARIANT shredding, not a Python loop) — a wider `TRY_CAST` than
+`parsing_ai_parse_document.py`'s own, since this one also needs
+`description` and `bbox[].page_id` (for `group_key`), both ignored by
+that module. `custom_parsing`/`azure_document_intelligence` rows shred
+the already-structured `sections` array instead — one row per section,
+`content_shape` always `"text"` (deterministic spreadsheet/OCR read, no
+shape ambiguity).
+
+**Verified live**: schema, renames, and the batching/delete-then-insert
+mechanics were exercised against the real workspace (see commit
+history). **NOT yet verified**: `group_key` for `pdf`/`docx` via
+`bbox[].page_id` — every empirical sample so far has been `.pptx`;
+real multi-page/multi-element `.pdf` and `.docx` files are still
+pending (deferred by choice, not an oversight — to be added and tested
+before trusting that logic for those formats specifically).
+
+Do not build on top of `silver_document_extracts` (chunking/gold) without
+re-reading this section for the latest status.
 
 ---
 
@@ -568,7 +673,7 @@ silver code.** At retrieval time (not yet built), for a given chunk: check
 for a `file`-scoped row matching `source_path` first (most specific),
 then a `directory`-scoped row matching `directory_scope`, then fall back
 to a `volume`-scoped default — same most-specific-wins cascade already
-used by `resolve_extraction_method()`, reused rather than reinvented.
+used by `resolve_parsing_method()`, reused rather than reinvented.
 Whichever row matches, run `is_account_group_member(group)` for each
 group in `mapped_groups`, **live, as the actual requesting user via
 on-behalf-of-user (OBO) execution** — not a cached value. This is the

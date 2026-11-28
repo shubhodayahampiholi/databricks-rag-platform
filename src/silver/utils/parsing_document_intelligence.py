@@ -1,10 +1,10 @@
 """
-Extraction via Azure AI Document Intelligence -- one of two primary
-engines for pdf/docx/pptx (alongside ai_parse_document), not just an OCR
+Parsing via Azure AI Document Intelligence -- one of two primary engines
+for pdf/docx/pptx (alongside ai_parse_document), not just an OCR
 fallback for scanned PDFs. Which engine a given path/file_type actually
-uses is a team config decision (src/silver/config/extraction.yml),
-driven by regulatory/compliance requirements in some regions and
-extraction-quality preference in others -- see project history.
+uses is a team config decision (src/silver/config/parsing.yml), driven
+by regulatory/compliance requirements in some regions and
+parsing-quality preference in others -- see project history.
 
 This function has NOT been executed against a real Azure resource -- no
 credentials or endpoint are available in the environment this was
@@ -25,7 +25,7 @@ it. Two things specifically worth checking before first real use:
 from azure.ai.documentintelligence import DocumentIntelligenceClient
 from azure.core.credentials import AzureKeyCredential
 
-from utils.custom_extraction import ExtractionResult, ExtractionSection
+from utils.custom_parsing import ParsingResult, ParsingSection
 
 # Databricks secret scope holding the Document Intelligence endpoint and
 # key. Provisioned once per platform, not per team -- see PREREQUISITES.md.
@@ -40,7 +40,7 @@ def _get_client() -> DocumentIntelligenceClient:
     )
 
 
-def azure_document_intelligence(content: bytes) -> ExtractionResult:
+def azure_document_intelligence(content: bytes) -> ParsingResult:
     """
     Uses the "prebuilt-read" model -- OCR plus plain text, without
     "prebuilt-layout"'s added cost/complexity of also extracting tables
@@ -58,17 +58,17 @@ def azure_document_intelligence(content: bytes) -> ExtractionResult:
         poller = client.begin_analyze_document("prebuilt-read", body=content)
         result = poller.result()
     except Exception as e:
-        return ExtractionResult(status="corrupt", full_text="", error_message=str(e))
+        return ParsingResult(status="corrupt", full_text="", error_message=str(e))
 
     sections = []
     full_text_parts = []
     for page_num, page in enumerate(result.pages or []):
         page_text = "\n".join(line.content for line in (page.lines or []))
         sections.append(
-            ExtractionSection(heading=None, text=page_text, position=page_num)
+            ParsingSection(heading=None, text=page_text, position=page_num)
         )
         full_text_parts.append(page_text)
 
     full_text = "\n\n".join(full_text_parts).strip()
     status = "success" if full_text else "empty"
-    return ExtractionResult(status=status, full_text=full_text, sections=sections)
+    return ParsingResult(status=status, full_text=full_text, sections=sections)

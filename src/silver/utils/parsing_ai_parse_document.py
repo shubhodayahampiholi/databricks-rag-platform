@@ -1,9 +1,9 @@
 """
-Extraction via Databricks' native ai_parse_document AI Function -- the
+Parsing via Databricks' native ai_parse_document AI Function -- the
 primary engine for pdf/docx/pptx (alongside Azure Document Intelligence
-as the team-configurable alternative; see extraction_pipeline.py).
+as the team-configurable alternative; see parsing_pipeline.py).
 
-Unlike every other extraction method in this package, this is NOT a
+Unlike every other parsing method in this package, this is NOT a
 Python-callable library -- ai_parse_document is a SQL function that runs
 on Databricks' own model-serving infrastructure. It cannot be called
 from inside a Python UDF (there's no library to import; the call has to
@@ -15,6 +15,8 @@ raw_parsed_data carries ai_parse_document's full VARIANT response
 through to silver_documents untouched -- source of truth for the engine's
 actual output, so full_text/sections can be re-derived later (e.g. once
 figure-element handling is redesigned) without re-running the parser.
+silver_document_extracts (see utils/document_extracts.py) is exactly
+that re-derivation, done properly at element grain, downstream of this.
 
 Output schema verified empirically against this project's real
 workspace (not assumed from documentation) -- confirmed:
@@ -25,7 +27,7 @@ workspace (not assumed from documentation) -- confirmed:
     "error_status": [{"error_message", "page_id"}], "metadata": {...}}
   - confirmed REJECTED outright (not attempted here): plain text
     ("Unsupported file format: unknown") and xlsx ("Unsupported file
-    format: xlsx") -- both are routed to custom_extraction instead.
+    format: xlsx") -- both are routed to custom_parsing instead.
   - confirmed speaker notes on pptx are NOT captured at all (verified
     against a test file with a populated notes_slide) -- this is a
     vision/layout model over rendered slides, not an OOXML-part reader.
@@ -36,11 +38,11 @@ workspace (not assumed from documentation) -- confirmed:
 NOT verified: documents with tables or multi-column layouts. The
 chart/figure-element investigation (docs/DESIGN.md) found real
 variability in what `content` looks like for type="figure" -- JSON,
-empty, plain text, or a low-confidence "..." placeholder -- not yet
-reflected in the parsing below, which still treats every element's
-`content` uniformly. Treat this as a solid first version for the common
-text-element case, not a complete mapping of every ai_parse_document
-output shape.
+empty, plain text, or a low-confidence "..." placeholder -- not reflected
+in the parsing below, which still treats every element's `content`
+uniformly for full_text/sections. That per-shape handling now lives in
+utils/document_extracts.py instead, operating on raw_parsed_data at
+element grain -- deliberately NOT duplicated here.
 """
 from pyspark.sql import DataFrame
 from pyspark.sql import functions as F

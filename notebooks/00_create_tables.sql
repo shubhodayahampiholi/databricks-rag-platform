@@ -101,6 +101,37 @@ CREATE TABLE IF NOT EXISTS silver_parse_failures (
 
 -- COMMAND ----------
 
+-- One row per element, not per document -- shredded from
+-- silver_documents.raw_parsed_data (ai_parse_document) or .sections
+-- (custom_parsing/azure_document_intelligence) by
+-- document_extracts_pipeline.py. Full delete-then-insert per doc_id on
+-- every rebuild, never a MERGE: element_id is assigned per-parse by
+-- ai_parse_document and is NOT a stable key across a re-parse of a new
+-- file version, so a keyed merge would orphan rows when an element
+-- count shrinks between versions. "extracted_at", not "parsed_at" --
+-- a deliberately different word from silver_documents' own timestamp,
+-- since parsing (running an engine) and extraction (shredding a
+-- successful parse into elements) are two distinct pipeline stages now.
+CREATE TABLE IF NOT EXISTS silver_document_extracts (
+  extract_id           STRING,
+  doc_id               STRING,
+  content_hash         STRING,
+  parsing_method_used  STRING,
+  group_key            STRING,
+  element_id           INT,
+  position             INT,
+  element_type         STRING,
+  element_role         STRING,
+  raw_content          STRING,
+  description          STRING,
+  confidence           DOUBLE,
+  content_shape        STRING,
+  semantic_text        STRING,
+  extracted_at         TIMESTAMP
+) USING DELTA;
+
+-- COMMAND ----------
+
 -- Access governance: platform owns this table's existence and schema;
 -- the governance team owns its rows (which groups map to which
 -- volume/directory/file scope). Never written by bronze or silver code.

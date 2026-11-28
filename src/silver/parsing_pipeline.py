@@ -2,6 +2,13 @@
 Silver pipeline: bronze_documents -> silver_documents, one row per
 doc_id, current state only (no history -- bronze already keeps that).
 
+"Parsing" here means running one of three engines to get raw content
+out of a file -- a distinct concept from "extraction," which is the
+separate, downstream step (document_extracts_pipeline.py) that shreds
+a successful parse's raw_parsed_data into retrieval-ready elements.
+Keeping these as two different words, not interchangeable, is
+deliberate -- see docs/DESIGN.md, Silver Layer.
+
 Reads bronze as a plain batch query, filtered by a watermark
 (ingestion_timestamp > MAX(parsed_at) already in silver), not a
 streaming read. This used to be a Change Data Feed stream, specifically
@@ -28,7 +35,7 @@ up at once -- an initial 28K-file backfill processes in ~140 batches of
 every new row's full binary content.
 
 Oversized-file skip: files above config.max_file_size_mb (default 100)
-never reach any extraction engine -- they're written straight to
+never reach any parsing engine -- they're written straight to
 silver_documents with parse_status "SKIPPED_MAX_SIZE" and zero parsing
 cost, and also logged to silver_parse_failures (not a parse failure,
 but silver_documents being current-state-only would otherwise lose the
@@ -46,14 +53,14 @@ nothing was ever known. Answered from bronze's full history (a plain
 batch read -- bronze is a plain Delta table now, so there's no
 restriction on reading it however needed).
 
-Extraction: three engines, not a library per file type. pdf/docx/pptx
-go through ai_parse_document (Databricks-native) or
+Parsing: three engines, not a library per file type. pdf/docx/pptx go
+through ai_parse_document (Databricks-native) or
 azure_document_intelligence (Azure-native; currently a documented TODO,
 not exercised -- no credentials exist to verify it, not in scope for
-now), chosen per team/path via config/extraction.yml -- a regulatory/
-compliance requirement in some regions, an extraction-quality preference
-in others. xlsx/xls/text go through custom_extraction, the narrow,
-explicit exception for formats neither native service covers (confirmed
+now), chosen per team/path via config/parsing.yml -- a regulatory/
+compliance requirement in some regions, a parsing-quality preference in
+others. xlsx/xls/text go through custom_parsing, the narrow, explicit
+exception for formats neither native service covers (confirmed
 empirically: ai_parse_document rejects both outright). ai_parse_document
 is a SQL function, not a Python library, so it can't share a UDF with
 the other two -- the dataframe is routed by resolved method and split
@@ -61,22 +68,21 @@ accordingly; see _process_batch.
 
 raw_parsed_data: ai_parse_document's full VARIANT response is carried
 through to silver_documents verbatim (see
-utils/extraction_ai_parse_document.py) -- NULL for the UDF-based engines,
+utils/parsing_ai_parse_document.py) -- NULL for the UDF-based engines,
 which never produce one. This is the source-of-truth preservation that
-lets full_text/sections be re-derived later without re-running the
-parser.
+lets full_text/sections -- and, properly, silver_document_extracts -- be
+derived later without re-running the parser.
 
-Cross-run extraction reuse: before running any engine, new content is
-checked against silver's own prior SUCCESSFUL extractions by
-content_hash (a rename, or a full path move, produces the same hash --
-this isn't scoped to "filename changed" specifically, the mechanism
-doesn't distinguish the two). Deliberately excludes prior FAILURES from
-being reused: a transient failure (an API timeout, say) must still get
-a fresh attempt, not be permanently stuck -- only "no successful
-extraction exists yet" triggers a real extraction call. Where more than
-one successful attempt exists for the same hash (re-extracted over time
-under a different engine), the most recent one wins, raw_parsed_data
-included.
+Cross-run parsing reuse: before running any engine, new content is
+checked against silver's own prior SUCCESSFUL parses by content_hash (a
+rename, or a full path move, produces the same hash -- this isn't
+scoped to "filename changed" specifically, the mechanism doesn't
+distinguish the two). Deliberately excludes prior FAILURES from being
+reused: a transient failure (an API timeout, say) must still get a
+fresh attempt, not be permanently stuck -- only "no successful parse
+exists yet" triggers a real engine call. Where more than one successful
+attempt exists for the same hash (re-parsed over time under a different
+engine), the most recent one wins, raw_parsed_data included.
 
 Parse failures are logged to silver_parse_failures (append-only -- a
 real history of attempts, which silver_documents itself can't give
@@ -108,10 +114,10 @@ from pyspark.sql.types import StructType, StructField, StringType, ArrayType, In
 
 from access.utils.scope import directory_scope_expr
 from utils.scd1 import apply_scd1
-from utils.extraction_config import resolve_extraction_method, load_extraction_config
-from utils.extraction_ai_parse_document import apply_ai_parse_document
-from utils.custom_extraction import custom_extraction
-from utils.extraction_document_intelligence import azure_document_intelligence
+from utils.parsing_config import resolve_parsing_method, load_parsing_config
+from utils.parsing_ai_parse_document import apply_ai_parse_document
+from utils.custom_parsing import custom_parsing
+from utils.parsing_document_intelligence import azure_document_intelligence
 
 # Methods callable from a per-row Python UDF. ai_parse_document is
 # deliberately NOT here -- it's a SQL function, not a Python library,
@@ -119,10 +125,10 @@ from utils.extraction_document_intelligence import azure_document_intelligence
 # apply_ai_parse_document, called directly on its own row subset below).
 UDF_METHOD_DISPATCH = {
     "azure_document_intelligence": lambda file_type, content: azure_document_intelligence(content),
-    "custom_extraction": lambda file_type, content: custom_extraction(file_type, content),
+    "custom_parsing": lambda file_type, content: custom_parsing(file_type, content),
 }
 
-EXTRACTION_SECTION_SCHEMA = ArrayType(StructType([
+PARSING_SECTION_SCHEMA = ArrayType(StructType([
     StructField("heading", StringType()),
     StructField("text", StringType()),
     StructField("position", IntegerType()),
@@ -132,19 +138,19 @@ EXTRACTION_SECTION_SCHEMA = ArrayType(StructType([
 # deliberately not part of this; the UDF-based engines never produce one,
 # so it's added as a literal NULL at the DataFrame level instead (see
 # udf_results below), same way unmatched_results does.
-EXTRACTION_SCHEMA = StructType([
+PARSING_SCHEMA = StructType([
     StructField("parsing_method_used", StringType()),
     StructField("parse_status", StringType()),
     StructField("full_text", StringType()),
-    StructField("sections", EXTRACTION_SECTION_SCHEMA),
+    StructField("sections", PARSING_SECTION_SCHEMA),
     StructField("error_message", StringType()),
 ])
-EXTRACTION_UDF_COLUMNS = ["parsing_method_used", "parse_status", "full_text", "sections", "error_message"]
+PARSING_UDF_COLUMNS = ["parsing_method_used", "parse_status", "full_text", "sections", "error_message"]
 
 # error_message travels through the computation (needed for the
 # failures table) but is deliberately NOT part of SILVER_COLUMNS below
 # -- it never lands in silver_documents itself.
-EXTRACTION_RESULT_COLUMNS = [
+PARSING_RESULT_COLUMNS = [
     "parsing_method_used", "parse_status", "full_text", "sections", "error_message", "raw_parsed_data",
 ]
 
@@ -161,45 +167,45 @@ FAILURE_COLUMNS = [
 ]
 
 
-def _make_resolve_method_udf(extraction_config):
+def _make_resolve_method_udf(parsing_config):
     """Routing only -- decides WHICH engine a row needs, doesn't run
-    any extraction itself. Needed before the dataframe can be split,
+    any parsing itself. Needed before the dataframe can be split,
     since ai_parse_document (SQL-level) and the UDF-callable methods
-    (azure_document_intelligence, custom_extraction) have to be applied
+    (azure_document_intelligence, custom_parsing) have to be applied
     to different row subsets, not uniformly to every row."""
     def _resolve(source_path: str, file_type: str):
-        decision = resolve_extraction_method(source_path, file_type, extraction_config)
+        decision = resolve_parsing_method(source_path, file_type, parsing_config)
         return decision.method  # None if matched_rule == "none"
 
     return F.udf(_resolve, StringType())
 
 
-def _make_udf_extract_udf():
-    def _extract_row(method: str, file_type: str, content: bytes):
-        extract_fn = UDF_METHOD_DISPATCH.get(method)
-        if extract_fn is None:
+def _make_udf_parse_udf():
+    def _parse_row(method: str, file_type: str, content: bytes):
+        parse_fn = UDF_METHOD_DISPATCH.get(method)
+        if parse_fn is None:
             return (method, "no_extraction_rule_matched", "", [], f"Unknown method: {method}")
 
-        result = extract_fn(file_type, content)
+        result = parse_fn(file_type, content)
         sections = [(s.heading, s.text, s.position) for s in result.sections]
         return (method, result.status, result.full_text, sections, result.error_message)
 
-    return F.udf(_extract_row, EXTRACTION_SCHEMA)
+    return F.udf(_parse_row, PARSING_SCHEMA)
 
 
-def _prior_successful_extractions(spark, silver_table):
-    """Most recent successful extraction per content_hash, from
-    silver's own committed state -- a plain batch read, no restriction
-    on this now that silver is a plain Delta table. Failures are
-    excluded on purpose: reusing a failed result would make a
-    transient failure permanent, since nothing would ever retry it.
+def _prior_successful_parses(spark, silver_table):
+    """Most recent successful parse per content_hash, from silver's own
+    committed state -- a plain batch read, no restriction on this now
+    that silver is a plain Delta table. Failures are excluded on
+    purpose: reusing a failed result would make a transient failure
+    permanent, since nothing would ever retry it.
 
-    raw_parsed_data is carried forward too -- a reused extraction is
-    the same ai_parse_document output as before, not a fresh one, so
+    raw_parsed_data is carried forward too -- a reused parse is the
+    same ai_parse_document output as before, not a fresh one, so
     there's nothing to null out. silver_documents has no error_message
     column (that lives in silver_parse_failures instead) -- a reused
-    successful extraction never has one anyway, so it's added back as a
-    literal NULL to match EXTRACTION_RESULT_COLUMNS' shape for the union
+    successful parse never has one anyway, so it's added back as a
+    literal NULL to match PARSING_RESULT_COLUMNS' shape for the union
     below."""
     window = Window.partitionBy("content_hash").orderBy(F.col("parsed_at").desc())
     return (
@@ -214,7 +220,7 @@ def _prior_successful_extractions(spark, silver_table):
 
 def _process_batch(
     batch_df, bronze_table, silver_table, failures_table,
-    resolve_method_udf, udf_extract_udf, volume_root, meta, max_file_size_bytes,
+    resolve_method_udf, udf_parse_udf, volume_root, meta, max_file_size_bytes,
 ):
     if batch_df.isEmpty():
         return
@@ -246,30 +252,30 @@ def _process_batch(
     not_extractable = with_scope.filter(F.col("is_deleted") | (~F.col("in_scope")))
 
     # Zero wasted compute on oversized files: split out before anything
-    # touches an extraction engine, not filtered after the fact.
+    # touches a parsing engine, not filtered after the fact.
     oversized = in_scope_live.filter(F.col("file_size") > F.lit(max_file_size_bytes))
-    extractable = in_scope_live.filter(F.col("file_size") <= F.lit(max_file_size_bytes))
+    parseable = in_scope_live.filter(F.col("file_size") <= F.lit(max_file_size_bytes))
 
     # Dedup within this batch only -- two new paths with identical
     # content arriving together shouldn't each trigger their own
-    # extraction call.
-    distinct_content = extractable.dropDuplicates(["content_hash"]).select(
+    # parse call.
+    distinct_content = parseable.dropDuplicates(["content_hash"]).select(
         "content_hash", "file_type", "source_path", "content"
     )
 
-    # Cross-run reuse: skip extraction entirely for content silver has
-    # already successfully extracted before, regardless of path/name.
-    prior_success = _prior_successful_extractions(spark, silver_table)
+    # Cross-run reuse: skip parsing entirely for content silver has
+    # already successfully parsed before, regardless of path/name.
+    prior_success = _prior_successful_parses(spark, silver_table)
     reusable_results = distinct_content.join(prior_success, "content_hash", "inner").select(
-        "content_hash", *EXTRACTION_RESULT_COLUMNS
+        "content_hash", *PARSING_RESULT_COLUMNS
     )
-    needs_extraction = distinct_content.join(prior_success.select("content_hash"), "content_hash", "left_anti")
+    needs_parsing = distinct_content.join(prior_success.select("content_hash"), "content_hash", "left_anti")
 
-    # Routing only, not extraction -- decides which of the three engines
+    # Routing only, not parsing -- decides which of the three engines
     # each distinct piece of content needs, so the dataframe can be
     # split accordingly below. ai_parse_document is a SQL function, not
     # a Python library -- it cannot share a UDF with the other two.
-    with_method = needs_extraction.withColumn(
+    with_method = needs_parsing.withColumn(
         "_method", resolve_method_udf(F.col("source_path"), F.col("file_type"))
     )
 
@@ -280,13 +286,13 @@ def _process_batch(
     )
 
     ai_parse_results = apply_ai_parse_document(ai_parse_rows).select(
-        "content_hash", *EXTRACTION_RESULT_COLUMNS
+        "content_hash", *PARSING_RESULT_COLUMNS
     )
     udf_results = (
         udf_rows.withColumn(
-            "extraction", udf_extract_udf(F.col("_method"), F.col("file_type"), F.col("content"))
+            "parse_result", udf_parse_udf(F.col("_method"), F.col("file_type"), F.col("content"))
         )
-        .select("content_hash", *[F.col(f"extraction.{c}").alias(c) for c in EXTRACTION_UDF_COLUMNS])
+        .select("content_hash", *[F.col(f"parse_result.{c}").alias(c) for c in PARSING_UDF_COLUMNS])
         .withColumn("raw_parsed_data", F.expr("CAST(NULL AS VARIANT)"))
     )
     unmatched_results = unmatched_rows.select(
@@ -294,25 +300,25 @@ def _process_batch(
         F.col("_method").alias("parsing_method_used"),
         F.lit("no_extraction_rule_matched").alias("parse_status"),
         F.lit("").alias("full_text"),
-        F.lit(None).cast(EXTRACTION_SECTION_SCHEMA).alias("sections"),
+        F.lit(None).cast(PARSING_SECTION_SCHEMA).alias("sections"),
         F.lit(None).cast("string").alias("error_message"),
         F.expr("CAST(NULL AS VARIANT)").alias("raw_parsed_data"),
     )
 
-    extraction_results = (
+    parsing_results = (
         reusable_results.unionByName(ai_parse_results)
         .unionByName(udf_results)
         .unionByName(unmatched_results)
     )
-    extracted_rows = (
-        extractable.join(extraction_results, "content_hash", "inner")
+    parsed_rows = (
+        parseable.join(parsing_results, "content_hash", "inner")
         .withColumn("parsed_at", F.current_timestamp())
     )
 
     skipped_rows = not_extractable
     for c, t in [
         ("parsing_method_used", "string"), ("parse_status", "string"),
-        ("full_text", "string"), ("sections", EXTRACTION_SECTION_SCHEMA),
+        ("full_text", "string"), ("sections", PARSING_SECTION_SCHEMA),
         ("error_message", "string"), ("raw_parsed_data", "variant"),
     ]:
         skipped_rows = skipped_rows.withColumn(c, F.lit(None).cast(t))
@@ -321,7 +327,7 @@ def _process_batch(
     oversized_rows = oversized
     for c, t in [
         ("parsing_method_used", "string"),
-        ("full_text", "string"), ("sections", EXTRACTION_SECTION_SCHEMA),
+        ("full_text", "string"), ("sections", PARSING_SECTION_SCHEMA),
         ("error_message", "string"), ("raw_parsed_data", "variant"),
     ]:
         oversized_rows = oversized_rows.withColumn(c, F.lit(None).cast(t))
@@ -333,8 +339,8 @@ def _process_batch(
 
     # Failures: everything that did NOT end in success, excluding plain
     # deletions/out-of-scope skips (those were never a document worth
-    # extracting in the first place, so there's no attempt to log).
-    # This includes SKIPPED_MAX_SIZE -- it isn't a parse failure, but
+    # parsing in the first place, so there's no attempt to log). This
+    # includes SKIPPED_MAX_SIZE -- it isn't a parse failure, but
     # silver_documents is current-state-only, so without a row here the
     # fact that a file was ever skipped for size is silently lost the
     # moment it's later reconsidered (file shrinks, or max_file_size_mb
@@ -347,14 +353,14 @@ def _process_batch(
     # not separate current_timestamp() calls that could drift apart by
     # a few milliseconds.
     failures = (
-        extracted_rows.filter(F.col("parse_status") != "success").select(FAILURE_COLUMNS)
+        parsed_rows.filter(F.col("parse_status") != "success").select(FAILURE_COLUMNS)
         .unionByName(oversized_rows.select(FAILURE_COLUMNS))
     )
     if not failures.isEmpty():
         failures.write.format("delta").mode("append").saveAsTable(failures_table)
 
     final_df = (
-        extracted_rows.unionByName(skipped_rows)
+        parsed_rows.unionByName(skipped_rows)
         .unionByName(oversized_rows)
         .select(SILVER_COLUMNS)
     )
@@ -368,17 +374,17 @@ def main():
     parser.add_argument("--silver-table", required=True)
     parser.add_argument("--failures-table", required=True)
     parser.add_argument("--source-volume-path", required=True)
-    parser.add_argument("--extraction-config-path", required=True)
+    parser.add_argument("--parsing-config-path", required=True)
     parser.add_argument("--source-metadata-path", required=True)
     args = parser.parse_args()
 
     spark = SparkSession.builder.getOrCreate()
 
-    extraction_config = load_extraction_config(args.extraction_config_path)
-    resolve_method_udf = _make_resolve_method_udf(extraction_config)
-    udf_extract_udf = _make_udf_extract_udf()
-    batch_size = extraction_config.get("batch_size", 200)
-    max_file_size_bytes = extraction_config.get("max_file_size_mb", 100) * 1024 * 1024
+    parsing_config = load_parsing_config(args.parsing_config_path)
+    resolve_method_udf = _make_resolve_method_udf(parsing_config)
+    udf_parse_udf = _make_udf_parse_udf()
+    batch_size = parsing_config.get("batch_size", 200)
+    max_file_size_bytes = parsing_config.get("max_file_size_mb", 100) * 1024 * 1024
 
     with open(args.source_metadata_path) as f:
         source_metadata = yaml.safe_load(f) or {}
@@ -435,7 +441,7 @@ def main():
         )
         _process_batch(
             chunk_df, args.bronze_table, args.silver_table, args.failures_table,
-            resolve_method_udf, udf_extract_udf, args.source_volume_path, meta,
+            resolve_method_udf, udf_parse_udf, args.source_volume_path, meta,
             max_file_size_bytes,
         )
 

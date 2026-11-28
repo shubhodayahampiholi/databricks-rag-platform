@@ -25,18 +25,20 @@ un-reconciled plan.
 ├── src/
 │   ├── bronze/             # volume_to_bronze_ingestion.py, reconcile_deletions.py,
 │   │                           utils/ (scd2.py, deletion.py), config/
-│   ├── silver/             # extraction_pipeline.py,
-│   │                           utils/ (scd1.py, the three extraction engines,
-│   │                           extraction_config.py), config/
+│   ├── silver/             # parsing_pipeline.py, document_extracts_pipeline.py,
+│   │                           utils/ (scd1.py, the three parsing engines,
+│   │                           parsing_config.py, document_extracts.py), config/
 │   ├── access/             # utils/scope.py -- generic, cross-layer scope
 │   │                           computation (not owned by bronze or silver)
 │   ├── metadata/           # config/source_metadata.yml -- per-team retrieval
 │   │                           facets, manual, not security-relevant
 │   └── gold/                # not yet rebuilt -- original code, untouched
+│   │                           (the old chunking_pipeline.py/chunking_config.py
+│   │                           cluster was dead Lakeflow-era code, removed)
 ├── resources/               # rag_pipeline_job.yml -- one Databricks Job:
 │   │                           create_tables -> bronze_ingest ->
-│   │                           reconcile_deletions -> silver_process
-│   └── (gold/chunking resources -- original, not yet reconciled)
+│   │                           reconcile_deletions -> silver_process ->
+│   │                           silver_document_extracts
 ├── config/unitycatalog.yml  # per-team bundle variables (catalog/schema/volume)
 └── databricks.yml           # root bundle definition
 ```

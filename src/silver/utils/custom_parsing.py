@@ -1,6 +1,6 @@
 """
-custom_extraction: the explicit, narrow exception to "Databricks-native
-or Azure-native only" extraction. Scoped ONLY to formats neither
+custom_parsing: the explicit, narrow exception to "Databricks-native or
+Azure-native only" parsing. Scoped ONLY to formats neither
 ai_parse_document nor Azure AI Document Intelligence covers:
 
 - xlsx/xls: ai_parse_document rejects xlsx outright (confirmed
@@ -12,7 +12,7 @@ ai_parse_document nor Azure AI Document Intelligence covers:
   that needs no library at all.
 
 pdf/docx/pptx are NOT handled here -- those go through ai_parse_document
-or azure_document_intelligence exclusively (see extraction_pipeline.py's
+or azure_document_intelligence exclusively (see parsing_pipeline.py's
 three-way dispatch). This is NOT a fallback for when the native options
 fail on a document they're supposed to handle -- it's a fixed, narrow
 set of formats those services were never going to support.
@@ -26,25 +26,25 @@ from openpyxl import load_workbook
 
 
 @dataclass
-class ExtractionSection:
+class ParsingSection:
     heading: Optional[str]
     text: str
     position: int
 
 
 @dataclass
-class ExtractionResult:
+class ParsingResult:
     status: str  # "success" | "empty" | "corrupt"
     full_text: str
-    sections: list[ExtractionSection] = field(default_factory=list)
+    sections: list[ParsingSection] = field(default_factory=list)
     error_message: Optional[str] = None
 
 
-def _extract_xlsx(content: bytes) -> ExtractionResult:
+def _parse_xlsx(content: bytes) -> ParsingResult:
     try:
         wb = load_workbook(io.BytesIO(content), data_only=True)
     except Exception as e:
-        return ExtractionResult(status="corrupt", full_text="", error_message=str(e))
+        return ParsingResult(status="corrupt", full_text="", error_message=str(e))
 
     sections, full_text_parts, position = [], [], 0
     for sheet in wb.worksheets:
@@ -57,23 +57,23 @@ def _extract_xlsx(content: bytes) -> ExtractionResult:
             row_text = ", ".join(f"{h}: {v}" for h, v in zip(header, row_values) if v)
             if not row_text:
                 continue
-            sections.append(ExtractionSection(heading=sheet.title, text=row_text, position=position))
+            sections.append(ParsingSection(heading=sheet.title, text=row_text, position=position))
             full_text_parts.append(row_text)
             position += 1
 
     full_text = "\n".join(full_text_parts).strip()
     status = "success" if full_text else "empty"
-    return ExtractionResult(status=status, full_text=full_text, sections=sections)
+    return ParsingResult(status=status, full_text=full_text, sections=sections)
 
 
-def _extract_xls_legacy(content: bytes) -> ExtractionResult:
+def _parse_xls_legacy(content: bytes) -> ParsingResult:
     """Legacy binary .xls format -- openpyxl only handles .xlsx, hence
     xlrd specifically for this one. xlrd dropped .xlsx support in newer
     versions but kept .xls, which is exactly the format this handles."""
     try:
         wb = xlrd.open_workbook(file_contents=content)
     except Exception as e:
-        return ExtractionResult(status="corrupt", full_text="", error_message=str(e))
+        return ParsingResult(status="corrupt", full_text="", error_message=str(e))
 
     sections, full_text_parts, position = [], [], 0
     for sheet in wb.sheets():
@@ -85,38 +85,38 @@ def _extract_xls_legacy(content: bytes) -> ExtractionResult:
             row_text = ", ".join(f"{h}: {v}" for h, v in zip(header, row_values) if v)
             if not row_text:
                 continue
-            sections.append(ExtractionSection(heading=sheet.name, text=row_text, position=position))
+            sections.append(ParsingSection(heading=sheet.name, text=row_text, position=position))
             full_text_parts.append(row_text)
             position += 1
 
     full_text = "\n".join(full_text_parts).strip()
     status = "success" if full_text else "empty"
-    return ExtractionResult(status=status, full_text=full_text, sections=sections)
+    return ParsingResult(status=status, full_text=full_text, sections=sections)
 
 
-def _extract_text(content: bytes) -> ExtractionResult:
+def _parse_text(content: bytes) -> ParsingResult:
     try:
         text = content.decode("utf-8").strip()
     except UnicodeDecodeError as e:
-        return ExtractionResult(status="corrupt", full_text="", error_message=str(e))
+        return ParsingResult(status="corrupt", full_text="", error_message=str(e))
 
     status = "success" if text else "empty"
-    sections = [ExtractionSection(heading=None, text=text, position=0)] if text else []
-    return ExtractionResult(status=status, full_text=text, sections=sections)
+    sections = [ParsingSection(heading=None, text=text, position=0)] if text else []
+    return ParsingResult(status=status, full_text=text, sections=sections)
 
 
 _HANDLERS = {
-    "xlsx": _extract_xlsx,
-    "xls": _extract_xls_legacy,
-    "text": _extract_text,
+    "xlsx": _parse_xlsx,
+    "xls": _parse_xls_legacy,
+    "text": _parse_text,
 }
 
 
-def custom_extraction(file_type: str, content: bytes) -> ExtractionResult:
+def custom_parsing(file_type: str, content: bytes) -> ParsingResult:
     handler = _HANDLERS.get(file_type)
     if handler is None:
-        return ExtractionResult(
+        return ParsingResult(
             status="corrupt", full_text="",
-            error_message=f"custom_extraction has no handler for file_type={file_type}",
+            error_message=f"custom_parsing has no handler for file_type={file_type}",
         )
     return handler(content)

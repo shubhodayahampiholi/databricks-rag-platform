@@ -1,11 +1,11 @@
-extraction:
+parsing:
   defaults:
     pdf: "ai_parse_document"
     docx: "ai_parse_document"
     pptx: "ai_parse_document"
-    xlsx: "custom_extraction"
-    xls: "custom_extraction"
-    text: "custom_extraction"
+    xlsx: "custom_parsing"
+    xls: "custom_parsing"
+    text: "custom_parsing"
   overrides:
     # Example: this path's PDFs must go through Azure Document
     # Intelligence instead of the platform default, per a regional
@@ -19,18 +19,19 @@ extraction:
       method: "azure_document_intelligence"
       on_failure: "atomic"
 
-# Per-run processing guardrails -- not per-file-type extraction routing,
-# so kept outside the `extraction:` block above.
+# Per-run processing guardrails -- not per-file-type parsing routing,
+# so kept outside the `parsing:` block above.
 #
-# batch_size: how many bronze rows extraction_pipeline.py processes per
-# internal batch within a single run. Keeps driver/executor memory flat
-# regardless of how many new rows the watermark picks up at once (e.g.
-# an initial 28K-file backfill) -- content is only ever materialized
-# batch_size rows at a time, never all-new-rows-at-once.
+# batch_size: how many bronze rows parsing_pipeline.py (and, separately,
+# document_extracts_pipeline.py) processes per internal batch within a
+# single run. Keeps driver/executor memory flat regardless of how many
+# new rows the watermark picks up at once (e.g. an initial 28K-file
+# backfill) -- content is only ever materialized batch_size rows at a
+# time, never all-new-rows-at-once.
 #
 # max_file_size_mb: files above this size never reach the parser --
 # immediately written to silver_documents with parse_status
-# "SKIPPED_MAX_SIZE" and zero extraction cost. A file already marked
+# "SKIPPED_MAX_SIZE" and zero parsing cost. A file already marked
 # SKIPPED_MAX_SIZE is reconsidered on a later run only if its bronze
 # file_size now fits under this threshold -- i.e. raising this value
 # is what makes previously-skipped files eligible again; it isn't

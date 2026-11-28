@@ -56,7 +56,7 @@ resources:
             - task_key: bronze_reconcile_deletions
           environment_key: silver_env
           spark_python_task:
-            python_file: "../src/silver/extraction_pipeline.py"
+            python_file: "../src/silver/parsing_pipeline.py"
             parameters:
               - "--src-root"
               - "${workspace.file_path}/src"
@@ -68,10 +68,26 @@ resources:
               - "${var.team_catalog}.${var.team_schema}.silver_parse_failures"
               - "--source-volume-path"
               - "/Volumes/${var.team_catalog}/${var.team_schema}/${var.source_volume_name}"
-              - "--extraction-config-path"
-              - "${workspace.file_path}/src/silver/config/extraction.yml"
+              - "--parsing-config-path"
+              - "${workspace.file_path}/src/silver/config/parsing.yml"
               - "--source-metadata-path"
               - "${workspace.file_path}/src/metadata/config/source_metadata.yml"
+
+        - task_key: silver_document_extracts
+          depends_on:
+            - task_key: silver_process
+          environment_key: extracts_env
+          spark_python_task:
+            python_file: "../src/silver/document_extracts_pipeline.py"
+            parameters:
+              - "--src-root"
+              - "${workspace.file_path}/src"
+              - "--silver-table"
+              - "${var.team_catalog}.${var.team_schema}.silver_documents"
+              - "--extracts-table"
+              - "${var.team_catalog}.${var.team_schema}.silver_document_extracts"
+              - "--parsing-config-path"
+              - "${workspace.file_path}/src/silver/config/parsing.yml"
 
       environments:
         - environment_key: bronze_env
@@ -86,5 +102,13 @@ resources:
               - openpyxl
               - xlrd
               - azure-ai-documentintelligence
+        # Reads only silver_documents' already-parsed output -- no raw
+        # file content, no parsing engine -- so none of silver_env's
+        # engine dependencies are needed here.
+        - environment_key: extracts_env
+          spec:
+            client: "2"
+            dependencies:
+              - pyyaml
       # Triggered manually for now -- add a schedule once the freshness
       # SLA is decided.
