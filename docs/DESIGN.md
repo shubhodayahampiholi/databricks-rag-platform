@@ -906,18 +906,45 @@ chunks. Harmless (a query matching that header text still finds it) but
 not optimal — merging tiny adjacent sections is a possible future
 refinement, not built.
 
-**Incrementality**: candidates are distinct `doc_id`s from
-`silver_document_extracts` with `extracted_at > watermark` (watermark =
-`MAX(created_at)` in `gold_document_chunks`) — no additional status filter
-needed, since by the time a `doc_id` reaches the extracts table it has
-already been filtered to `parse_status == "success"` upstream; a `doc_id`
-with zero current extract rows (failed, deleted, never succeeded) simply
-never appears here and correctly ends up with zero gold chunks after the
-delete-then-rebuild below. Full delete-then-insert per `doc_id`, never a
-`MERGE` — chunk membership isn't a stable key across a re-parse any more
-than `element_id` is. Same `batch_size`-driven chunking as every earlier
-stage (`src/gold/config/chunking.yml` — gold's own config, not reused from
-silver's `parsing.yml`, same pattern as every layer having its own).
+**Incrementality**: candidates are `silver_documents` rows with
+`parsed_at > watermark` (watermark = `MAX(created_at)` in
+`gold_document_chunks`) — **not** sourced from
+`silver_document_extracts.extracted_at`, despite extracts being what gold
+actually reads to build chunks. This mirrors `document_extracts_pipeline.py`'s
+own candidate query exactly, one hop downstream, for the identical reason:
+**a real bug, caught on review, not hypothetical** — a `doc_id` that goes
+`success → deleted` or `success → failed` has ALL its extract rows deleted
+by the previous stage, leaving zero rows in `silver_document_extracts` for
+any `extracted_at`-based filter to ever match again. Sourcing candidates
+from extracts (the original version of this script did exactly that) meant
+such a `doc_id` could never be reselected, and its gold chunks orphaned
+permanently — confirmed live: before the fix, deleting a test file left its
+chunk sitting in `gold_document_chunks` forever; after the fix, the same
+deletion correctly drops it to zero rows. `_process_doc_batch`'s own
+delete-then-insert already handled the zero-extract-rows case correctly
+(the delete runs before the empty check) — the bug was purely in which
+table decided who's a candidate. Full delete-then-insert per `doc_id`,
+never a `MERGE` — chunk membership isn't a stable key across a re-parse
+any more than `element_id` is. Same `batch_size`-driven chunking as every
+earlier stage (`src/gold/config/chunking.yml` — gold's own config, not
+reused from silver's `parsing.yml`, same pattern as every layer having
+its own).
+
+**Known, separately-scoped issue, not yet fixed**: the watermark pattern
+used here and at every earlier stage compares a *source*-side timestamp
+(e.g. `ingestion_timestamp`) against a *target*-side watermark
+(`MAX(parsed_at)`, processing time) — two different clocks that only line
+up because source timestamps normally precede processing by a comfortable
+margin. If a run commits some batches and then crashes before the rest,
+the retry's watermark reflects "whenever the surviving batch was
+processed moments ago," which can be *newer* than the still-unprocessed
+candidates' source timestamps — silently dropping them forever, not just
+reordering them. Caught on review; the robust fix (comparing each
+`doc_id`'s own previously-recorded source timestamp via anti-join, not a
+global watermark inequality) needs a schema addition on
+`silver_document_extracts`/`gold_document_chunks` to carry the source
+timestamp they were each built from, so it's being tracked as its own
+follow-up rather than folded into this fix.
 
 **Implementation note**: the actual grouping/packing (`utils/chunking.py`)
 runs via `groupBy("doc_id").applyInPandas(...)`, not a driver-side Python
@@ -954,6 +981,13 @@ column — the original design's gold schema had one, and it directly
 contradicted the redesigned access model (labels + live resolution, see
 below). This table only carries `directory_scope`/`source_path` so that
 resolution can happen downstream, at query time, never baked in here.
+
+**`delta.enableChangeDataFeed = true` set at creation**, not added later
+— Databricks Vector Search's Delta Sync Index requires CDF on its source
+table, and this is the table that index will eventually read from.
+Setting it now (and via `ALTER TABLE` on the already-existing live table,
+confirmed live) costs nothing and avoids a migration once embedding
+actually gets built.
 
 ### Embedding — original plan, not built, not reconciled
 

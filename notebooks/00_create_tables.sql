@@ -147,6 +147,11 @@ CREATE TABLE IF NOT EXISTS silver_document_extracts (
 -- happen downstream. Full delete-then-insert per doc_id on every
 -- rebuild, same reasoning as silver_document_extracts -- chunk
 -- membership isn't a stable key across a re-parse.
+-- delta.enableChangeDataFeed = true set at creation, not added later:
+-- Databricks Vector Search's Delta Sync Index requires CDF on its
+-- source table, and this is the table that index will eventually read
+-- from. Setting it now costs nothing and avoids an ALTER TABLE
+-- migration once embedding/retrieval actually gets built.
 CREATE TABLE IF NOT EXISTS gold_document_chunks (
   chunk_id         STRING,
   doc_id           STRING,
@@ -166,7 +171,8 @@ CREATE TABLE IF NOT EXISTS gold_document_chunks (
   chunk_text       STRING,
   token_count_est  INT,
   created_at       TIMESTAMP
-) USING DELTA;
+) USING DELTA
+TBLPROPERTIES (delta.enableChangeDataFeed = true);
 
 -- COMMAND ----------
 

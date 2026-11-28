@@ -6,13 +6,21 @@ logic; this script is just the incremental orchestration around it,
 same shape as document_extracts_pipeline.py's own main()/batching.
 
 Watermark: MAX(created_at) already in gold_document_chunks. Candidates
-are DISTINCT doc_ids from silver_document_extracts with extracted_at >
-watermark -- not filtered by anything else, since by the time a doc_id
-reaches this table it has ALREADY been filtered to parse_status ==
-"success" rows by document_extracts_pipeline.py; a doc_id with zero
-current extract rows (failed, deleted, or never succeeded) simply never
-appears here and correctly ends up with zero gold chunks after the
-delete-then-rebuild below.
+are silver_documents rows with parsed_at > watermark -- deliberately
+NOT sourced from silver_document_extracts.extracted_at, and NOT
+filtered to any extracts-side condition. This mirrors
+document_extracts_pipeline.py's own candidate query exactly, one hop
+downstream, for the same reason: a doc_id that goes success -> deleted
+or success -> failed has ALL its extract rows deleted by the previous
+stage, leaving ZERO rows in silver_document_extracts for any
+extracted_at-based filter to ever match again -- a real bug caught on
+review, not a hypothetical. Sourcing candidates from
+silver_document_extracts would mean such a doc_id can never be
+reselected, and its now-orphaned gold chunks would never be cleaned up.
+_process_doc_batch's own delete-then-insert already handles the
+zero-extract-rows case correctly (the delete runs before the empty
+check) -- the fix only needed to change which table decides who's a
+candidate.
 
 Processing per doc_id, every time it's selected as a candidate: delete
 its existing rows from gold_document_chunks unconditionally, then
@@ -96,9 +104,9 @@ def main():
 
     candidate_ids = [
         row.doc_id for row in
-        spark.table(args.extracts_table)
-        .filter(F.col("extracted_at") > F.lit(last_watermark))
-        .select("doc_id").distinct()
+        spark.table(args.silver_table)
+        .filter(F.col("parsed_at") > F.lit(last_watermark))
+        .select("doc_id")
         .collect()
     ]
 
