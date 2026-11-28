@@ -1,0 +1,83 @@
+resources:
+  jobs:
+    rag_pipeline:
+      name: "${bundle.target}_${var.team_name}_rag_pipeline"
+      tasks:
+        - task_key: create_tables
+          notebook_task:
+            notebook_path: "../notebooks/00_create_tables.sql"
+            base_parameters:
+              catalog: "${var.team_catalog}"
+              schema: "${var.team_schema}"
+            warehouse_id: "${var.sql_warehouse_id}"
+
+        - task_key: bronze_ingest
+          depends_on:
+            - task_key: create_tables
+          environment_key: bronze_env
+          spark_python_task:
+            python_file: "../src/bronze/ingest.py"
+            parameters:
+              - "--source-volume-path"
+              - "/Volumes/${var.team_catalog}/${var.team_schema}/${var.source_volume_name}"
+              - "--bronze-table"
+              - "${var.team_catalog}.${var.team_schema}.bronze_documents"
+              - "--deletion-audit-table"
+              - "${var.team_catalog}.${var.team_schema}.bronze_deletion_audit"
+              - "--ingestion-scope-config-path"
+              - "${workspace.file_path}/src/bronze/config/ingestion_scope.yml"
+              - "--checkpoint-root"
+              - "/Volumes/${var.team_catalog}/${var.team_schema}/pipeline_checkpoints/bronze_ingest"
+
+        - task_key: bronze_reconcile_deletions
+          depends_on:
+            - task_key: bronze_ingest
+          environment_key: bronze_env
+          spark_python_task:
+            python_file: "../src/bronze/reconcile_deletions.py"
+            parameters:
+              - "--source-volume-path"
+              - "/Volumes/${var.team_catalog}/${var.team_schema}/${var.source_volume_name}"
+              - "--bronze-table"
+              - "${var.team_catalog}.${var.team_schema}.bronze_documents"
+              - "--deletion-audit-table"
+              - "${var.team_catalog}.${var.team_schema}.bronze_deletion_audit"
+
+        - task_key: silver_process
+          depends_on:
+            - task_key: bronze_reconcile_deletions
+          environment_key: silver_env
+          spark_python_task:
+            python_file: "../src/silver/extraction_pipeline.py"
+            parameters:
+              - "--src-root"
+              - "${workspace.file_path}/src"
+              - "--bronze-table"
+              - "${var.team_catalog}.${var.team_schema}.bronze_documents"
+              - "--silver-table"
+              - "${var.team_catalog}.${var.team_schema}.silver_documents"
+              - "--source-volume-path"
+              - "/Volumes/${var.team_catalog}/${var.team_schema}/${var.source_volume_name}"
+              - "--extraction-config-path"
+              - "${workspace.file_path}/src/silver/config/extraction.yml"
+              - "--team-metadata-path"
+              - "${workspace.file_path}/src/metadata/config/team_metadata.yml"
+              - "--checkpoint-location"
+              - "/Volumes/${var.team_catalog}/${var.team_schema}/pipeline_checkpoints/silver_process"
+
+      environments:
+        - environment_key: bronze_env
+          spec:
+            client: "2"
+            dependencies:
+              - pyyaml
+        - environment_key: silver_env
+          spec:
+            client: "2"
+            dependencies:
+              - pymupdf
+              - python-docx
+              - openpyxl
+              - azure-ai-documentintelligence
+      # Triggered manually for now -- add a schedule once the freshness
+      # SLA is decided.

@@ -1,4 +1,33 @@
+bundle:
+  name: databricks-rag-platform
+
+# Plain Delta tables + Databricks Jobs now, not Lakeflow Declarative
+# Pipelines -- see project history for why (repeated structural fights
+# with Lakeflow's self-reference and streaming-source restrictions over
+# a design that isn't actually exotic). Gold/retrieval resources get
+# added back to this include list once those layers are being built.
+include:
+  - resources/rag_pipeline_job.yml
+
 variables:
+  team_name:
+    description: "Short team identifier used in resource names (e.g. c360)."
+  team_catalog:
+    description: "Unity Catalog catalog holding this team's RAG platform resources."
+  team_schema:
+    description: "Schema within team_catalog holding bronze/silver/gold tables and volumes."
+  source_volume_name:
+    description: "Volume within team_schema where source files for bronze ingestion land."
+  sql_warehouse_id:
+    description: "SQL warehouse used to run the DDL bootstrap notebook."
   embedding_model:
     description: "The single embedding model this gold pipeline uses. Changing this requires a blue-green index migration, not a config edit -- see docs/DESIGN.md."
     default: "databricks-gte-large-en"
+
+targets:
+  dev:
+    mode: development
+    default: true
+    workspace:
+      host: https://dbc-c0eeba54-2b78.cloud.databricks.com/
+      profile: rag-platform-dev

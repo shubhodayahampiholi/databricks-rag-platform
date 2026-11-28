@@ -1,0 +1,14 @@
+# Team-facing: controls which file types this team's bronze corpus includes.
+# Editable without a bundle redeploy -- the pipeline reads this file fresh
+# on every update.
+#
+# null (default): capture every file, every type, including types bronze
+# doesn't recognize at all (file_type = "unknown"). This is bronze's normal
+# "capture everything" behavior.
+#
+# A list of file types (from: pdf, text, docx, pptx, xlsx, xls) restricts
+# this team's bronze to ONLY those types -- anything else, including
+# unrecognized types, is never written to bronze_documents at all. This is
+# a deliberate per-team scoping decision, not a content-validity judgment.
+ingestion_scope:
+  allowed_file_types: null

@@ -19,7 +19,7 @@ it. Two things specifically worth checking before first real use:
 from azure.ai.documentintelligence import DocumentIntelligenceClient
 from azure.core.credentials import AzureKeyCredential
 
-from extraction_methods import ExtractionResult, ExtractionSection
+from utils.extraction_methods import ExtractionResult, ExtractionSection
 
 # Databricks secret scope holding the Document Intelligence endpoint and
 # key. Provisioned once per platform, not per team -- see PREREQUISITES.md.

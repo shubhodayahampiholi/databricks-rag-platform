@@ -1,0 +1,9 @@
+# Manual, per-team retrieval-filter metadata -- not derived from file
+# content or path. Every document from this team's volume gets the same
+# three values. These are plain facets for narrowing search relevance;
+# they never go through the access_scope_mapping group-resolution
+# mechanism (see docs/DESIGN.md's access-vs-metadata label split) --
+# only data_classification-style labels do that.
+meta_department: "Customer Effectiveness"
+meta_region: "EU"
+meta_product: "Sensodyne"

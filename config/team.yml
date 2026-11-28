@@ -1,0 +1,4 @@
+team_name: c360
+team_catalog: customer360_catlg
+team_schema: stravito
+source_volume_name: stravito_documents
