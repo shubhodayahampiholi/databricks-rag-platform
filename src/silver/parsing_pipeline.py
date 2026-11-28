@@ -9,20 +9,32 @@ a successful parse's raw_parsed_data into retrieval-ready elements.
 Keeping these as two different words, not interchangeable, is
 deliberate -- see docs/DESIGN.md, Silver Layer.
 
-Reads bronze as a plain batch query, filtered by a watermark
-(ingestion_timestamp > MAX(parsed_at) already in silver), not a
-streaming read. This used to be a Change Data Feed stream, specifically
-to tolerate bronze's non-append SCD2 updates without erroring (a plain
-streaming read breaks on those outright). Once off Lakeflow, that whole
-mechanism turned out to be unnecessary complexity: silver is a plain
-script with full read access to both tables, so a watermark in a column
-we already have (parsed_at) gives the same "only what's new since last
-run" result as the streaming checkpoint did, without a checkpoint
-location, without delta.enableChangeDataFeed, and without the
-checkpoint-to-table-identity coupling that broke twice during schema
-testing (DIFFERENT_DELTA_TABLE_READ_BY_STREAMING_SOURCE) -- a watermark
-column has no such hidden binding; drop and recreate a table, and it
-just reads as whatever's in the fresh one.
+Reads bronze as a plain batch query, not a streaming read. This used to
+be a Change Data Feed stream, specifically to tolerate bronze's
+non-append SCD2 updates without erroring (a plain streaming read breaks
+on those outright). Once off Lakeflow, that whole mechanism turned out
+to be unnecessary complexity: silver is a plain script with full read
+access to both tables, so a per-doc_id comparison against a column we
+already have (ingestion_timestamp) gives the same "only what's new
+since last run" result as the streaming checkpoint did, without a
+checkpoint location, without delta.enableChangeDataFeed, and without
+the checkpoint-to-table-identity coupling that broke twice during
+schema testing (DIFFERENT_DELTA_TABLE_READ_BY_STREAMING_SOURCE).
+
+Candidate selection is a per-doc_id comparison (bronze's current
+ingestion_timestamp against silver's own last-recorded one for that
+doc_id, via a left join), NOT a global MAX(parsed_at) watermark
+inequality -- fixes a real bug caught on review: parsed_at is a
+processing-time value, set independently per batch, while
+ingestion_timestamp is a source-side value normally set long before any
+processing run starts. A blind MAX-based watermark is only safe if a
+run is all-or-nothing; since batches commit independently here, a crash
+partway through a run could let one surviving batch's processing time
+become the new global watermark, silently excluding other, still-
+pending candidates whose source timestamp predates it -- which is the
+*normal* case, not an edge case. Comparing each doc_id against its own
+prior value is immune to this: one doc_id's batch can never affect
+another's candidacy.
 
 Batching: candidate doc_ids (not content -- just the key and the two
 columns needed to compute the candidate set) are collected to the
@@ -105,7 +117,6 @@ if "--src-root" in sys.argv:
         sys.path.insert(0, _src_root)
 
 import argparse
-import datetime
 
 import yaml
 from pyspark.sql import SparkSession, Window
@@ -394,20 +405,32 @@ def main():
         "product": source_metadata.get("meta_product"),
     }
 
-    # Watermark: everything in bronze with a newer ingestion_timestamp
-    # than the latest thing silver has already processed. NULL (no rows
-    # yet, or a freshly recreated table) means "process everything" --
-    # handled by defaulting to the epoch rather than skipping the filter,
-    # so this stays one code path, not a special-cased first run.
-    last_watermark = (
-        spark.table(args.silver_table).agg(F.max("parsed_at")).collect()[0][0]
-        or datetime.datetime(1970, 1, 1)
+    # Per-doc_id comparison against silver's own recorded
+    # ingestion_timestamp, not a global MAX(parsed_at) watermark -- fixes
+    # a real bug caught on review: parsed_at is a processing-time value,
+    # set independently per batch; if a run commits some batches and
+    # crashes before the rest, the surviving batch's processing time can
+    # exceed other, still-pending candidates' ingestion_timestamp (a
+    # source-side value, normally set long before any processing run
+    # starts), silently dropping them forever on retry. silver_documents
+    # already carries its own ingestion_timestamp for every candidate it
+    # has ever seen (every candidate gets a row: success, failure, skip,
+    # or delete), so no separate tracking table is needed here -- unlike
+    # document_extracts_pipeline.py/chunking_pipeline.py, whose output is
+    # sparse (a doc_id can legitimately produce zero rows), which use
+    # pipeline_watermarks instead. NULL on the left join (no silver row
+    # yet, or a freshly recreated table) means "process this doc_id" --
+    # one code path, not a special-cased first run.
+    bronze_current = spark.table(args.bronze_table).filter(F.col("valid_to").isNull())
+    last_seen = spark.table(args.silver_table).select(
+        "doc_id", F.col("ingestion_timestamp").alias("_last_ingestion_timestamp")
     )
-
     new_ids = (
-        spark.table(args.bronze_table)
-        .filter(F.col("valid_to").isNull())
-        .filter(F.col("ingestion_timestamp") > F.lit(last_watermark))
+        bronze_current.join(last_seen, "doc_id", "left")
+        .filter(
+            F.col("_last_ingestion_timestamp").isNull()
+            | (F.col("ingestion_timestamp") > F.col("_last_ingestion_timestamp"))
+        )
         .select("doc_id")
     )
 

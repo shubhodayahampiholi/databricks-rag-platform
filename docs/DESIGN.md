@@ -251,16 +251,20 @@ below for why that split matters, not just for naming tidiness.
 ### What parsing is now
 
 `src/silver/parsing_pipeline.py`, a Databricks Job task. Reads bronze
-as a **plain batch query** filtered by a watermark
-(`ingestion_timestamp > MAX(parsed_at)` already in silver) — not a
-streaming read, and not Change Data Feed either, despite CDF having
-solved the non-append-update problem correctly. Once off Lakeflow, CDF
-turned out to be unnecessary complexity of its own: silver has
-unrestricted read access to both tables as a plain script, so a watermark
-in an ordinary column gives the same "only what's new" result without a
+as a **plain batch query** — not a streaming read, and not Change Data
+Feed either, despite CDF having solved the non-append-update problem
+correctly. Once off Lakeflow, CDF turned out to be unnecessary
+complexity of its own: silver has unrestricted read access to both
+tables as a plain script, so a per-`doc_id` comparison against a column
+we already have gives the same "only what's new" result without a
 checkpoint, without `enableChangeDataFeed`, and without the
 checkpoint-to-table-identity coupling that caused real problems in
 bronze. No checkpoint volume path exists for silver at all now.
+Candidate selection is **not** a global `MAX(parsed_at)` watermark
+inequality (an earlier version of this pipeline worked that way, and it
+had a real bug — see `pipeline_watermarks` below) — see that section for
+the actual per-`doc_id` mechanism and why it replaced the simpler-looking
+global watermark.
 
 **Naming note**: every "extraction"-named column/table was renamed to
 "parse" (`extraction_status` → `parse_status`, `extraction_method_used`
@@ -308,6 +312,74 @@ not CLI args, since they're per-team tuning, not pipeline wiring:
   query (bronze rows currently marked `SKIPPED_MAX_SIZE` in silver whose
   *current* `file_size` fits the *current* threshold), not a special
   case triggered by detecting a config change.
+
+### `pipeline_watermarks` — per-doc_id candidate tracking, replacing a global watermark that was silently unsafe
+
+**A real bug, caught on review, not hypothetical.** Every incremental
+stage originally compared a *source*-side timestamp against a
+*target*-side `MAX(processing_timestamp)` watermark — e.g.
+`bronze.ingestion_timestamp > MAX(silver.parsed_at)`. That only works if
+a run is all-or-nothing. It isn't: candidates are chunked into
+`batch_size` groups and each batch commits independently. If a run
+commits some batches and then crashes before the rest, the retry's
+watermark reflects "whenever the surviving batch happened to be
+processed" — a wall-clock value that can be *newer* than other,
+still-unprocessed candidates' source timestamps (which were normally set
+well before the run even started). Those candidates then silently fail
+the `>` comparison forever, not just on the next run — they look
+indistinguishable from "already done."
+
+**The fix**: compare each `doc_id` against its own previously-recorded
+source timestamp, never a cross-`doc_id` global `MAX`. One `doc_id`'s
+batch can then never affect another `doc_id`'s candidacy, crash or no
+crash.
+
+- **Parsing stage needs no new table.** `silver_documents` already gets
+  a row for every candidate regardless of outcome (success, failure,
+  skip, delete) and already carries its own `ingestion_timestamp`.
+  Candidates are found via a left join — `bronze` rows where either no
+  `silver_documents` row exists yet for that `doc_id`, or bronze's
+  current `ingestion_timestamp` exceeds silver's own recorded one.
+- **Extraction and chunking stages are sparse** — a `doc_id` can
+  legitimately produce zero rows (parse failed, or deleted) — so there's
+  nowhere on `silver_document_extracts`/`gold_document_chunks` themselves
+  to record "I checked this and correctly found nothing." These two
+  share a new table instead:
+  ```
+  pipeline_watermarks (
+    stage             string    -- "silver_document_extracts" | "gold_document_chunks"
+    doc_id            string
+    source_timestamp  timestamp -- the silver_documents.parsed_at value this doc_id was last checked against
+    checked_at        timestamp
+  )
+  ```
+  Upserted after **every** batch, for **every** `doc_id` in it —
+  regardless of whether that batch produced any content rows. Candidates
+  are a left join against this table filtered to the relevant `stage`:
+  no entry, or `silver_documents.parsed_at` newer than the recorded
+  `source_timestamp`.
+
+**Verified live, not just reasoned about** — this is the exact
+failure mode the old design was vulnerable to, deliberately reproduced:
+1. Ran the full pipeline to a clean baseline (`pipeline_watermarks` got
+   exactly one entry per `doc_id` per stage, confirmed by count matching
+   `silver_documents` exactly).
+2. Re-ran with no changes — confirmed `checked_at` had a single distinct
+   value across all rows per stage, i.e. nothing was touched (correct
+   steady state, no wasted reprocessing).
+3. Manually corrupted one real `doc_id`'s `pipeline_watermarks` entries
+   to `source_timestamp = 2030-01-01` — simulating exactly what a
+   crash-mid-batch could produce under the old design (one doc's
+   recorded timestamp far ahead of reality).
+4. Made a genuine content change to a **different** real document and
+   re-ran the pipeline.
+5. Confirmed the changed document was correctly detected and
+   reprocessed through both stages (fresh `source_timestamp`/`checked_at`
+   in both), while the corrupted entry sat completely untouched and had
+   zero effect on the other document's candidacy. Under the old
+   global-`MAX` design, that corrupted entry would have become the
+   watermark for the *entire table* and silently blocked every other
+   document from ever being reselected again.
 
 ### Deletion suppression
 
@@ -906,45 +978,20 @@ chunks. Harmless (a query matching that header text still finds it) but
 not optimal — merging tiny adjacent sections is a possible future
 refinement, not built.
 
-**Incrementality**: candidates are `silver_documents` rows with
-`parsed_at > watermark` (watermark = `MAX(created_at)` in
-`gold_document_chunks`) — **not** sourced from
+**Incrementality**: candidates are found via `pipeline_watermarks`
+(`stage = "gold_document_chunks"`), comparing each `doc_id` against its
+own previously-recorded `silver_documents.parsed_at` value — **not** a
+global `MAX` watermark, and **not** sourced from
 `silver_document_extracts.extracted_at`, despite extracts being what gold
-actually reads to build chunks. This mirrors `document_extracts_pipeline.py`'s
-own candidate query exactly, one hop downstream, for the identical reason:
-**a real bug, caught on review, not hypothetical** — a `doc_id` that goes
-`success → deleted` or `success → failed` has ALL its extract rows deleted
-by the previous stage, leaving zero rows in `silver_document_extracts` for
-any `extracted_at`-based filter to ever match again. Sourcing candidates
-from extracts (the original version of this script did exactly that) meant
-such a `doc_id` could never be reselected, and its gold chunks orphaned
-permanently — confirmed live: before the fix, deleting a test file left its
-chunk sitting in `gold_document_chunks` forever; after the fix, the same
-deletion correctly drops it to zero rows. `_process_doc_batch`'s own
-delete-then-insert already handled the zero-extract-rows case correctly
-(the delete runs before the empty check) — the bug was purely in which
-table decided who's a candidate. Full delete-then-insert per `doc_id`,
-never a `MERGE` — chunk membership isn't a stable key across a re-parse
-any more than `element_id` is. Same `batch_size`-driven chunking as every
-earlier stage (`src/gold/config/chunking.yml` — gold's own config, not
-reused from silver's `parsing.yml`, same pattern as every layer having
-its own).
-
-**Known, separately-scoped issue, not yet fixed**: the watermark pattern
-used here and at every earlier stage compares a *source*-side timestamp
-(e.g. `ingestion_timestamp`) against a *target*-side watermark
-(`MAX(parsed_at)`, processing time) — two different clocks that only line
-up because source timestamps normally precede processing by a comfortable
-margin. If a run commits some batches and then crashes before the rest,
-the retry's watermark reflects "whenever the surviving batch was
-processed moments ago," which can be *newer* than the still-unprocessed
-candidates' source timestamps — silently dropping them forever, not just
-reordering them. Caught on review; the robust fix (comparing each
-`doc_id`'s own previously-recorded source timestamp via anti-join, not a
-global watermark inequality) needs a schema addition on
-`silver_document_extracts`/`gold_document_chunks` to carry the source
-timestamp they were each built from, so it's being tracked as its own
-follow-up rather than folded into this fix.
+actually reads to build chunks. Two bugs, caught on review, fixed
+together since they're the same root cause one layer apart — see
+`pipeline_watermarks` under Silver Layer above for the full mechanics and
+live verification; same fix, applied here one hop downstream. Full
+delete-then-insert per `doc_id`, never a `MERGE` — chunk membership isn't
+a stable key across a re-parse any more than `element_id` is. Same
+`batch_size`-driven chunking as every earlier stage
+(`src/gold/config/chunking.yml` — gold's own config, not reused from
+silver's `parsing.yml`, same pattern as every layer having its own).
 
 **Implementation note**: the actual grouping/packing (`utils/chunking.py`)
 runs via `groupBy("doc_id").applyInPandas(...)`, not a driver-side Python

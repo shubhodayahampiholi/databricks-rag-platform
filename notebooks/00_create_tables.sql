@@ -176,6 +176,34 @@ TBLPROPERTIES (delta.enableChangeDataFeed = true);
 
 -- COMMAND ----------
 
+-- Tracks, per incremental pipeline stage, the exact source-side
+-- timestamp value each doc_id was last considered against -- NOT a
+-- global MAX watermark. Fixes a real bug (caught on review): comparing
+-- a source timestamp against a target-side MAX(processing_timestamp)
+-- silently drops not-yet-processed candidates if a run commits some
+-- batches and crashes before the rest, since the surviving batch's
+-- processing timestamp can exceed other, still-pending candidates'
+-- source timestamps (normally set well before any processing run even
+-- starts). Comparing each doc_id against its OWN last-recorded value
+-- instead is immune to that -- one batch's entry can never affect
+-- another doc_id's candidacy.
+--
+-- Only needed by stages whose output is SPARSE (a doc_id can
+-- legitimately produce zero rows: silver_document_extracts,
+-- gold_document_chunks) -- parsing_pipeline.py doesn't use this table
+-- at all, since silver_documents already gets a row for every
+-- candidate regardless of outcome (success, failure, skip, delete) and
+-- already carries its own ingestion_timestamp to compare against
+-- directly.
+CREATE TABLE IF NOT EXISTS pipeline_watermarks (
+  stage             STRING,
+  doc_id            STRING,
+  source_timestamp  TIMESTAMP,
+  checked_at        TIMESTAMP
+) USING DELTA;
+
+-- COMMAND ----------
+
 -- Access governance: platform owns this table's existence and schema;
 -- the governance team owns its rows (which groups map to which
 -- volume/directory/file scope). Never written by bronze or silver code.

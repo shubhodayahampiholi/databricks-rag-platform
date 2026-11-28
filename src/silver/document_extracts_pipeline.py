@@ -9,19 +9,34 @@ job task, so this can be rebuilt from raw_parsed_data anytime the
 interpretation rules improve, without re-running parsing_pipeline.py or
 re-paying for ai_parse_document.
 
-Watermark: MAX(extracted_at) already in silver_document_extracts.
-Candidates are silver_documents rows with parsed_at > watermark --
-deliberately NOT filtered to parse_status == "success" at this stage.
-That filter comes later, at the insert decision. The reason: this
-query's job is "which doc_ids changed state since last run," not "which
-doc_ids succeeded." A doc_id that goes success -> failed (same path,
-re-parsed, now corrupt) or success -> deleted needs its STALE extract
-rows from the earlier successful parse removed -- and because
-silver_documents is current-state-only (SCD1), that transition is only
-visible by comparing timestamps, never by filtering on the CURRENT
-status. Narrowing this query to success-only would mean such a doc_id
-is never selected again, and its now-wrong extract rows would never be
-cleaned up. See docs/DESIGN.md for the full worked example.
+Candidate selection is a per-doc_id comparison against
+pipeline_watermarks (stage = STAGE_NAME), NOT a global
+MAX(extracted_at) watermark inequality against this table's own output
+-- fixes a real bug caught on review. Two problems with the old
+approach, not one:
+
+1. extracted_at is a processing-time value, independent per batch; a
+   crash partway through a run could let one surviving batch's
+   processing time become the new global watermark, silently excluding
+   other, still-pending candidates whose silver_documents.parsed_at
+   predates it (the normal case, not an edge case).
+2. This stage's output is SPARSE -- a doc_id with parse_status !=
+   "success" legitimately produces ZERO rows here. Sourcing candidates
+   from this table's own extracted_at (as the original version did)
+   meant a doc_id that goes success -> failed/deleted could never be
+   reselected at all: zero rows means no extracted_at value anywhere
+   for that doc_id, ever, for a filter to match. (silver_documents
+   itself doesn't have this problem -- every candidate gets a row there
+   regardless of outcome -- which is why parsing_pipeline.py's own fix
+   for the same class of bug didn't need a tracking table.)
+
+pipeline_watermarks(stage, doc_id, source_timestamp, checked_at) is
+upserted after every batch, for every doc_id in it, regardless of
+whether that batch produced any extract rows -- recording "I checked
+this doc_id against this parsed_at value" is the whole point, separate
+from whether there was content to shred. Comparing each doc_id against
+its own prior recorded value (not a cross-doc_id global MAX) is immune
+to both problems above.
 
 Processing per doc_id, every time it's selected as a candidate: delete
 its existing rows from silver_document_extracts unconditionally, then
@@ -46,7 +61,6 @@ if "--src-root" in sys.argv:
         sys.path.insert(0, _src_root)
 
 import argparse
-import datetime
 
 from delta.tables import DeltaTable
 from pyspark.sql import SparkSession
@@ -55,8 +69,10 @@ from pyspark.sql import functions as F
 from utils.parsing_config import load_parsing_config
 from utils.document_extracts import shred_ai_parse_document, shred_sections
 
+STAGE_NAME = "silver_document_extracts"
 
-def _process_doc_batch(spark, doc_ids, silver_table, extracts_table):
+
+def _process_doc_batch(spark, doc_ids, silver_table, extracts_table, watermark_table):
     if not doc_ids:
         return
 
@@ -64,20 +80,35 @@ def _process_doc_batch(spark, doc_ids, silver_table, extracts_table):
     # module docstring for why this can't be scoped to a status filter.
     DeltaTable.forName(spark, extracts_table).delete(F.col("doc_id").isin(doc_ids))
 
-    successful = (
-        spark.table(silver_table)
-        .filter(F.col("doc_id").isin(doc_ids))
-        .filter(F.col("parse_status") == "success")
+    batch_docs = spark.table(silver_table).filter(F.col("doc_id").isin(doc_ids))
+    successful = batch_docs.filter(F.col("parse_status") == "success")
+
+    if not successful.isEmpty():
+        ai_parse_docs = successful.filter(F.col("parsing_method_used") == "ai_parse_document")
+        other_docs = successful.filter(F.col("parsing_method_used") != "ai_parse_document")
+        extracted = shred_ai_parse_document(ai_parse_docs).unionByName(shred_sections(other_docs))
+        if not extracted.isEmpty():
+            extracted.write.format("delta").mode("append").saveAsTable(extracts_table)
+
+    # Record every candidate in this batch as checked, regardless of
+    # whether it produced output rows -- this table's job is tracking
+    # "what source state have I already considered," not projecting
+    # content, so a doc_id that correctly produces zero extract rows
+    # (failed/corrupt/deleted) still needs an entry. Without this, such
+    # a doc_id would look "never checked" forever and get reselected as
+    # a candidate on every single run.
+    watermark_updates = (
+        batch_docs.select("doc_id", F.col("parsed_at").alias("source_timestamp"))
+        .withColumn("stage", F.lit(STAGE_NAME))
+        .withColumn("checked_at", F.current_timestamp())
     )
-    if successful.isEmpty():
-        return
-
-    ai_parse_docs = successful.filter(F.col("parsing_method_used") == "ai_parse_document")
-    other_docs = successful.filter(F.col("parsing_method_used") != "ai_parse_document")
-
-    extracted = shred_ai_parse_document(ai_parse_docs).unionByName(shred_sections(other_docs))
-    if not extracted.isEmpty():
-        extracted.write.format("delta").mode("append").saveAsTable(extracts_table)
+    (
+        DeltaTable.forName(spark, watermark_table).alias("t")
+        .merge(watermark_updates.alias("s"), "t.stage = s.stage AND t.doc_id = s.doc_id")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute()
+    )
 
 
 def main():
@@ -85,6 +116,7 @@ def main():
     parser.add_argument("--src-root", required=True)
     parser.add_argument("--silver-table", required=True)
     parser.add_argument("--extracts-table", required=True)
+    parser.add_argument("--watermark-table", required=True)
     parser.add_argument("--parsing-config-path", required=True)
     args = parser.parse_args()
 
@@ -92,22 +124,26 @@ def main():
     parsing_config = load_parsing_config(args.parsing_config_path)
     batch_size = parsing_config.get("batch_size", 200)
 
-    last_watermark = (
-        spark.table(args.extracts_table).agg(F.max("extracted_at")).collect()[0][0]
-        or datetime.datetime(1970, 1, 1)
+    tracked = (
+        spark.table(args.watermark_table)
+        .filter(F.col("stage") == STAGE_NAME)
+        .select("doc_id", F.col("source_timestamp").alias("_last_checked"))
     )
-
     candidate_ids = [
         row.doc_id for row in
         spark.table(args.silver_table)
-        .filter(F.col("parsed_at") > F.lit(last_watermark))
+        .join(tracked, "doc_id", "left")
+        .filter(
+            F.col("_last_checked").isNull()
+            | (F.col("parsed_at") > F.col("_last_checked"))
+        )
         .select("doc_id")
         .collect()
     ]
 
     for i in range(0, len(candidate_ids), batch_size):
         chunk_ids = candidate_ids[i:i + batch_size]
-        _process_doc_batch(spark, chunk_ids, args.silver_table, args.extracts_table)
+        _process_doc_batch(spark, chunk_ids, args.silver_table, args.extracts_table, args.watermark_table)
 
 
 if __name__ == "__main__":

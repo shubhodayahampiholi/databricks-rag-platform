@@ -86,6 +86,8 @@ resources:
               - "${var.team_catalog}.${var.team_schema}.silver_documents"
               - "--extracts-table"
               - "${var.team_catalog}.${var.team_schema}.silver_document_extracts"
+              - "--watermark-table"
+              - "${var.team_catalog}.${var.team_schema}.pipeline_watermarks"
               - "--parsing-config-path"
               - "${workspace.file_path}/src/silver/config/parsing.yml"
 
@@ -104,6 +106,8 @@ resources:
               - "${var.team_catalog}.${var.team_schema}.silver_document_extracts"
               - "--gold-table"
               - "${var.team_catalog}.${var.team_schema}.gold_document_chunks"
+              - "--watermark-table"
+              - "${var.team_catalog}.${var.team_schema}.pipeline_watermarks"
               - "--chunking-config-path"
               - "${workspace.file_path}/src/gold/config/chunking.yml"
 
