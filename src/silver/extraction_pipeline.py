@@ -3,13 +3,13 @@ Silver pipeline: bronze_documents -> silver_documents, one row per
 doc_id, current state only (no history -- bronze already keeps that).
 
 Reads bronze as a plain batch query, filtered by a watermark
-(ingestion_timestamp > MAX(processed_at) already in silver), not a
+(ingestion_timestamp > MAX(extracted_at) already in silver), not a
 streaming read. This used to be a Change Data Feed stream, specifically
 to tolerate bronze's non-append SCD2 updates without erroring (a plain
 streaming read breaks on those outright). Once off Lakeflow, that whole
 mechanism turned out to be unnecessary complexity: silver is a plain
 script with full read access to both tables, so a watermark in a column
-we already have (processed_at) gives the same "only what's new since
+we already have (extracted_at) gives the same "only what's new since
 last run" result as the streaming checkpoint did, without a checkpoint
 location, without delta.enableChangeDataFeed, and without the
 checkpoint-to-table-identity coupling that broke twice during schema
@@ -33,15 +33,32 @@ restriction on reading it however needed).
 
 Extraction: three engines, not a library per file type. pdf/docx/pptx
 go through ai_parse_document (Databricks-native) or
-azure_document_intelligence (Azure-native), chosen per team/path via
-config/extraction.yml -- a regulatory/compliance requirement in some
-regions, an extraction-quality preference in others. xlsx/xls/text go
-through custom_extraction, the narrow, explicit exception for formats
-neither native service covers (confirmed empirically: ai_parse_document
-rejects both outright). ai_parse_document is a SQL function, not a
-Python library, so it can't share a UDF with the other two -- the
-dataframe is routed by resolved method and split accordingly; see
-_process_batch.
+azure_document_intelligence (Azure-native; currently a documented TODO,
+not exercised -- no credentials exist to verify it, not in scope for
+now), chosen per team/path via config/extraction.yml -- a regulatory/
+compliance requirement in some regions, an extraction-quality preference
+in others. xlsx/xls/text go through custom_extraction, the narrow,
+explicit exception for formats neither native service covers (confirmed
+empirically: ai_parse_document rejects both outright). ai_parse_document
+is a SQL function, not a Python library, so it can't share a UDF with
+the other two -- the dataframe is routed by resolved method and split
+accordingly; see _process_batch.
+
+Cross-run extraction reuse: before running any engine, new content is
+checked against silver's own prior SUCCESSFUL extractions by
+content_hash (a rename, or a full path move, produces the same hash --
+this isn't scoped to "filename changed" specifically, the mechanism
+doesn't distinguish the two). Deliberately excludes prior FAILURES from
+being reused: a transient failure (an API timeout, say) must still get
+a fresh attempt, not be permanently stuck -- only "no successful
+extraction exists yet" triggers a real extraction call. Where more than
+one successful attempt exists for the same hash (re-extracted over time
+under a different engine), the most recent one wins.
+
+Extraction failures are logged to silver_extraction_failures (append-
+only -- a real history of attempts, which silver_documents itself
+can't give since it's current-state-only) rather than carried as a
+sparse error_message column on silver_documents itself.
 """
 import sys
 
@@ -62,7 +79,7 @@ import argparse
 import datetime
 
 import yaml
-from pyspark.sql import SparkSession
+from pyspark.sql import SparkSession, Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import StructType, StructField, StringType, ArrayType, IntegerType
 
@@ -96,6 +113,9 @@ EXTRACTION_SCHEMA = StructType([
     StructField("error_message", StringType()),
 ])
 
+# error_message travels through the computation (needed for the
+# failures table) but is deliberately NOT part of SILVER_COLUMNS below
+# -- it never lands in silver_documents itself.
 EXTRACTION_RESULT_COLUMNS = [
     "extraction_method_used", "extraction_status", "full_text", "sections", "error_message",
 ]
@@ -103,8 +123,13 @@ EXTRACTION_RESULT_COLUMNS = [
 SILVER_COLUMNS = [
     "doc_id", "source_path", "file_name", "file_type", "content_hash", "is_deleted",
     "directory_scope", "meta_department", "meta_region", "meta_product",
-    *EXTRACTION_RESULT_COLUMNS,
-    "file_modification_time", "ingestion_timestamp", "processed_at",
+    "extraction_method_used", "extraction_status", "full_text", "sections",
+    "file_modification_time", "ingestion_timestamp", "extracted_at",
+]
+
+FAILURE_COLUMNS = [
+    "doc_id", "source_path", "file_name",
+    "extraction_method_used", "extraction_status", "error_message", "extraction_attempted_at",
 ]
 
 
@@ -134,7 +159,29 @@ def _make_udf_extract_udf():
     return F.udf(_extract_row, EXTRACTION_SCHEMA)
 
 
-def _process_batch(batch_df, bronze_table, silver_table, resolve_method_udf, udf_extract_udf, volume_root, meta):
+def _prior_successful_extractions(spark, silver_table):
+    """Most recent successful extraction per content_hash, from
+    silver's own committed state -- a plain batch read, no restriction
+    on this now that silver is a plain Delta table. Failures are
+    excluded on purpose: reusing a failed result would make a
+    transient failure permanent, since nothing would ever retry it.
+
+    silver_documents has no error_message column (that lives in
+    silver_extraction_failures instead) -- a reused successful
+    extraction never has one anyway, so it's added back as a literal
+    NULL to match EXTRACTION_RESULT_COLUMNS' shape for the union below."""
+    window = Window.partitionBy("content_hash").orderBy(F.col("extracted_at").desc())
+    return (
+        spark.table(silver_table)
+        .filter(F.col("extraction_status") == "success")
+        .withColumn("_rn", F.row_number().over(window))
+        .filter(F.col("_rn") == 1)
+        .select("content_hash", "extraction_method_used", "extraction_status", "full_text", "sections")
+        .withColumn("error_message", F.lit(None).cast("string"))
+    )
+
+
+def _process_batch(batch_df, bronze_table, silver_table, failures_table, resolve_method_udf, udf_extract_udf, volume_root, meta):
     if batch_df.isEmpty():
         return
 
@@ -166,22 +213,24 @@ def _process_batch(batch_df, bronze_table, silver_table, resolve_method_udf, udf
 
     # Dedup within this batch only -- two new paths with identical
     # content arriving together shouldn't each trigger their own
-    # extraction call. Cross-run dedup against already-extracted content
-    # isn't implemented -- see project history for why (it would need
-    # reading silver's own committed state, same shape of problem CDF
-    # was introduced to solve for reading bronze, but silver has no
-    # equivalent "different pipeline's table" escape hatch for its own
-    # data).
+    # extraction call.
     distinct_content = extractable.dropDuplicates(["content_hash"]).select(
         "content_hash", "file_type", "source_path", "content"
     )
 
+    # Cross-run reuse: skip extraction entirely for content silver has
+    # already successfully extracted before, regardless of path/name.
+    prior_success = _prior_successful_extractions(spark, silver_table)
+    reusable_results = distinct_content.join(prior_success, "content_hash", "inner").select(
+        "content_hash", *EXTRACTION_RESULT_COLUMNS
+    )
+    needs_extraction = distinct_content.join(prior_success.select("content_hash"), "content_hash", "left_anti")
+
     # Routing only, not extraction -- decides which of the three engines
-    # (ai_parse_document, azure_document_intelligence, custom_extraction)
     # each distinct piece of content needs, so the dataframe can be
     # split accordingly below. ai_parse_document is a SQL function, not
     # a Python library -- it cannot share a UDF with the other two.
-    with_method = distinct_content.withColumn(
+    with_method = needs_extraction.withColumn(
         "_method", resolve_method_udf(F.col("source_path"), F.col("file_type"))
     )
 
@@ -206,8 +255,15 @@ def _process_batch(batch_df, bronze_table, silver_table, resolve_method_udf, udf
         F.lit(None).cast("string").alias("error_message"),
     )
 
-    extraction_results = ai_parse_results.unionByName(udf_results).unionByName(unmatched_results)
-    extracted_rows = extractable.join(extraction_results, "content_hash", "inner")
+    extraction_results = (
+        reusable_results.unionByName(ai_parse_results)
+        .unionByName(udf_results)
+        .unionByName(unmatched_results)
+    )
+    extracted_rows = (
+        extractable.join(extraction_results, "content_hash", "inner")
+        .withColumn("extracted_at", F.current_timestamp())
+    )
 
     skipped_rows = not_extractable
     for c, t in [
@@ -215,13 +271,24 @@ def _process_batch(batch_df, bronze_table, silver_table, resolve_method_udf, udf
         ("full_text", "string"), ("sections", EXTRACTION_SECTION_SCHEMA), ("error_message", "string"),
     ]:
         skipped_rows = skipped_rows.withColumn(c, F.lit(None).cast(t))
+    skipped_rows = skipped_rows.withColumn("extracted_at", F.current_timestamp())
 
-    final_df = (
-        extracted_rows.unionByName(skipped_rows)
-        .withColumn("processed_at", F.current_timestamp())
-        .select(SILVER_COLUMNS)
+    # Failures: only rows that actually went through an extraction
+    # attempt (not deletions or out-of-scope skips) and didn't succeed.
+    # Append-only -- a history of attempts over time, not a current-
+    # state projection. Shares the same extracted_at/attempted_at value
+    # as the corresponding silver_documents row -- one timestamp
+    # computed above, not two separate current_timestamp() calls that
+    # could drift apart by a few milliseconds.
+    failures = (
+        extracted_rows.filter(F.col("extraction_status") != "success")
+        .withColumnRenamed("extracted_at", "extraction_attempted_at")
+        .select(FAILURE_COLUMNS)
     )
+    if not failures.isEmpty():
+        failures.write.format("delta").mode("append").saveAsTable(failures_table)
 
+    final_df = extracted_rows.unionByName(skipped_rows).select(SILVER_COLUMNS)
     apply_scd1(silver_table, final_df, key_col="doc_id", sequence_col="file_modification_time")
 
 
@@ -230,6 +297,7 @@ def main():
     parser.add_argument("--src-root", required=True)  # consumed above, before imports; re-declared so argparse doesn't reject it
     parser.add_argument("--bronze-table", required=True)
     parser.add_argument("--silver-table", required=True)
+    parser.add_argument("--failures-table", required=True)
     parser.add_argument("--source-volume-path", required=True)
     parser.add_argument("--extraction-config-path", required=True)
     parser.add_argument("--source-metadata-path", required=True)
@@ -255,7 +323,7 @@ def main():
     # handled by defaulting to the epoch rather than skipping the filter,
     # so this stays one code path, not a special-cased first run.
     last_watermark = (
-        spark.table(args.silver_table).agg(F.max("processed_at")).collect()[0][0]
+        spark.table(args.silver_table).agg(F.max("extracted_at")).collect()[0][0]
         or datetime.datetime(1970, 1, 1)
     )
 
@@ -266,7 +334,7 @@ def main():
     )
 
     _process_batch(
-        new_bronze_rows, args.bronze_table, args.silver_table,
+        new_bronze_rows, args.bronze_table, args.silver_table, args.failures_table,
         resolve_method_udf, udf_extract_udf, args.source_volume_path, meta,
     )
 

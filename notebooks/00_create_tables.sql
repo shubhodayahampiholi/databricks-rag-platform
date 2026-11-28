@@ -53,6 +53,10 @@ CREATE TABLE IF NOT EXISTS bronze_deletion_audit (
 
 -- Silver: current state only, one row per doc_id, with extracted text
 -- and the scope/metadata columns retrieval will eventually filter on.
+-- No error_message here -- extraction failures go to
+-- silver_extraction_failures instead (below), since a sparse column
+-- that's only ever populated on failure doesn't belong on the table
+-- representing current, usable state.
 CREATE TABLE IF NOT EXISTS silver_documents (
   doc_id                  STRING,
   source_path             STRING,
@@ -68,10 +72,26 @@ CREATE TABLE IF NOT EXISTS silver_documents (
   extraction_status       STRING,
   full_text               STRING,
   sections                ARRAY<STRUCT<heading: STRING, text: STRING, position: INT>>,
-  error_message           STRING,
   file_modification_time  TIMESTAMP,
   ingestion_timestamp     TIMESTAMP,
-  processed_at            TIMESTAMP
+  extracted_at            TIMESTAMP
+) USING DELTA;
+
+-- COMMAND ----------
+
+-- Append-only log of extraction attempts that didn't succeed --
+-- deliberately separate from silver_documents (which is current-state-
+-- only and would otherwise lose this the moment a file is re-attempted
+-- or superseded). Every attempt is kept, even repeated failures for
+-- the same file across runs -- this is a history, not a snapshot.
+CREATE TABLE IF NOT EXISTS silver_extraction_failures (
+  doc_id                   STRING,
+  source_path              STRING,
+  file_name                STRING,
+  extraction_method_used   STRING,
+  extraction_status        STRING,
+  error_message            STRING,
+  extraction_attempted_at  TIMESTAMP
 ) USING DELTA;
 
 -- COMMAND ----------

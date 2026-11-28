@@ -64,6 +64,8 @@ resources:
               - "${var.team_catalog}.${var.team_schema}.bronze_documents"
               - "--silver-table"
               - "${var.team_catalog}.${var.team_schema}.silver_documents"
+              - "--failures-table"
+              - "${var.team_catalog}.${var.team_schema}.silver_extraction_failures"
               - "--source-volume-path"
               - "/Volumes/${var.team_catalog}/${var.team_schema}/${var.source_volume_name}"
               - "--extraction-config-path"
