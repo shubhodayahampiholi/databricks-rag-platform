@@ -1,35 +1,56 @@
 # databricks-rag-platform
 
 A reference implementation of a governed, multi-tenant RAG platform on
-Databricks and Azure — ingestion through evaluation, with Declarative
-Automation Bundle-based CI/CD for team onboarding.
+Databricks — ingestion through evaluation. Verified against a real
+Databricks workspace (AWS-backed; the platform itself is not Azure-
+specific, though one extraction engine optionally uses Azure AI Document
+Intelligence — see below).
 
 ## What this is
 
-A working bundle definition and pipeline codebase implementing the
-architecture documented in full in [`docs/DESIGN.md`](docs/DESIGN.md) —
-every design decision here, along with the reasoning behind it, lives there.
-This repo is the concrete "how it's actually built" companion to that
-document.
+A working bundle definition and pipeline codebase. **Read
+[`docs/DESIGN.md`](docs/DESIGN.md) first, specifically its "Status" section
+at the top** — large parts of the original design were replaced, not just
+implemented, once building bronze and silver against a real workspace
+surfaced structural problems with the original plan (Lakeflow Declarative
+Pipelines, Azure/ADLS assumptions, and a since-redesigned access-control
+model all changed). The design doc's status section tells you precisely
+which parts below are built-and-verified versus still the original,
+un-reconciled plan.
 
 ## Structure
 ```
-├── docs/DESIGN.md       # full architecture and rationale
-├── src/                 # pipeline logic, per layer (bronze -> evaluation)
-├── resources/           # DAB resource definitions (pipelines, dashboards,
-│                           alerts, indexes, serving endpoints)
-├── config/               # team-facing config (extraction, chunking,
-│                           embedding, retrieval, evaluation)
-├── databricks.yml        # root bundle definition
-└── .github/workflows/    # CI/CD: validate, then gated deploy
+├── docs/DESIGN.md         # architecture, rationale, and current build status
+├── notebooks/              # 00_create_tables.sql -- idempotent DDL bootstrap
+├── src/
+│   ├── bronze/             # volume_to_bronze_ingestion.py, reconcile_deletions.py,
+│   │                           utils/ (scd2.py, deletion.py), config/
+│   ├── silver/             # extraction_pipeline.py,
+│   │                           utils/ (scd1.py, the three extraction engines,
+│   │                           extraction_config.py), config/
+│   ├── access/             # utils/scope.py -- generic, cross-layer scope
+│   │                           computation (not owned by bronze or silver)
+│   ├── metadata/           # config/source_metadata.yml -- per-team retrieval
+│   │                           facets, manual, not security-relevant
+│   └── gold/                # not yet rebuilt -- original code, untouched
+├── resources/               # rag_pipeline_job.yml -- one Databricks Job:
+│   │                           create_tables -> bronze_ingest ->
+│   │                           reconcile_deletions -> silver_process
+│   └── (gold/chunking resources -- original, not yet reconciled)
+├── config/unitycatalog.yml  # per-team bundle variables (catalog/schema/volume)
+└── databricks.yml           # root bundle definition
 ```
 
 ## Getting started
 
-See [`PREREQUISITES.md`](PREREQUISITES.md) before deploying anything.
+See [`PREREQUISITES.md`](PREREQUISITES.md) — note it still describes the
+original Azure/ADLS assumptions; `docs/DESIGN.md`'s own Prerequisites
+section reflects what was actually provisioned.
 
 ## Status
 
-Built layer by layer, matching the design doc's own sequence: bronze first,
-then silver, gold, retrieval, evaluation. Each layer is complete and
-documented before the next begins.
+See `docs/DESIGN.md`'s "Status, read this first" section — bronze and
+silver's extraction are built and verified; chunking, gold, retrieval, and
+evaluation are not yet built, and a real open problem (chart/figure
+extraction quality) is actively being investigated before silver is
+considered finished.

@@ -1,262 +1,497 @@
-# Enterprise RAG Platform on Databricks + Azure — Locked Design
+# Enterprise RAG Platform on Databricks — Design
 
-## Guiding principle
+## Status, read this first
 
-The platform owns the **mechanism** — anything that determines whether something
-is done correctly and safely. A team owns the **judgment and content** — anything
-that genuinely varies by domain. Everything below is organized around that split,
-and every layer follows the same shape: sensible platform-provided default,
-explicit team override where it's genuinely needed, nothing silently dropped,
-nothing silently ambiguous.
+This doc originally described a Lakeflow-Declarative-Pipelines, Azure/ADLS,
+resolved-ACL-in-gold design. Building bronze and silver against a real
+workspace surfaced enough structural problems with that design that large
+parts of it were replaced, not just implemented. This revision reflects
+**what's actually built and verified**, not the original plan. Status per
+layer:
+
+- **Bronze: built, verified against a real workspace.** Plain Delta table +
+  Databricks Job, not Lakeflow. See "Why Lakeflow was abandoned" below.
+- **Silver (extraction): built, verified against a real workspace**,
+  including live tests of `ai_parse_document`'s actual output schema and
+  its real rejections (xlsx, plain text). Chunking is not built.
+- **Access/governance model: redesigned, not yet implemented.** No
+  retrieval layer exists yet to apply it. The model below (labels +
+  live resolution) replaces the original `resolved_acl_group`-baked-into-
+  gold design entirely — if gold/retrieval get built from the untouched
+  sections further down before this is reconciled, they will conflict.
+- **Gold, Retrieval, Evaluation, Cost Governance: unchanged from the
+  original design, not built, not reconciled against bronze/silver's
+  actual shape.** Treat everything from "Gold Layer" onward as the
+  original aspirational plan, not verified reality. In particular, gold's
+  schema still shows `resolved_acl_group` as a stored column — that
+  directly contradicts the access model in this revision and needs
+  resolving before gold is built, not carried forward as-is.
+- **Chunking of rich elements (charts, tables, figures) is an open,
+  actively-being-investigated problem**, not yet designed. See
+  "Open problem: chart/figure extraction quality" below.
 
 ---
 
-## Prerequisites (per application team)
+## Why Lakeflow Declarative Pipelines was abandoned
 
-- Dedicated Azure resource group and ADLS Gen2 storage account/directory.
-- ADLS Gen2 registered with Unity Catalog as an **External Location**.
-- File events enabled on the external location (prerequisite for Autoloader
-  file-notification mode — required permissions granted up front).
-- Dedicated Unity Catalog **catalog** and **schema** for the team.
-- An **External Volume** created on the schema, pointing at the team's ADLS Gen2
-  directory — this is a zero-copy governed abstraction. Files are never copied
-  or moved; UC governs read/audit against the real files in place.
-- A separate **Managed Volume** on the same schema, reserved for pipeline
-  internals (checkpoints) — never nested inside the external/source volume.
-  Rationale: source data and pipeline operational metadata are different
-  governance domains with different lifecycles; mixing them risks checkpoint
-  corruption and conflates two things that should stay separable.
+Both bronze and silver were originally built on Lakeflow Declarative
+Pipelines (`dlt.table`, `dlt.apply_changes`, streaming tables). Three
+separate, confirmed-empirically structural restrictions made it the wrong
+tool for a design that isn't actually exotic (SCD2 history, deletion
+tombstones, a current-state projection):
+
+1. **Self-reference is rejected outright.** A table cannot read its own
+   prior committed state from within its own definition —
+   `REFERENCE_DLT_DATASET_OUTSIDE_QUERY_DEFINITION`, and this applies to
+   *any* reference (not just `dlt.read`, a plain module-level
+   `spark.table()` call hits it too). This blocked a "skip re-extraction
+   for already-seen content" optimization entirely while on Lakeflow.
+2. **A streaming read breaks the instant its source does a non-append
+   update.** Bronze's own SCD2 merge constantly closes out superseded
+   rows — a real, expected operation, not an edge case — and Structured
+   Streaming's Delta source rejects that outright
+   (`DELTA_SOURCE_TABLE_IGNORE_CHANGES`). Change Data Feed was tried as a
+   fix; it worked, but added a checkpoint, a `delta.enableChangeDataFeed`
+   requirement, and a checkpoint-to-table-identity coupling that broke
+   twice during ordinary schema iteration
+   (`DIFFERENT_DELTA_TABLE_READ_BY_STREAMING_SOURCE` — dropping and
+   recreating a table invalidates every checkpoint that ever read it).
+3. **`apply_changes` requires a streaming source.** Once bronze's read was
+   switched to batch to avoid problem 2, `apply_changes` itself rejected
+   it the other way.
+
+The actual fix for all three: stop using Lakeflow's managed mechanisms and
+write the merge logic directly. Auto Loader (still genuinely useful — see
+below) feeds a `foreachBatch` sink that runs an explicit `MERGE INTO`
+against a plain Delta table. No self-reference rule, no streaming-source
+restriction, no apply_changes, because none of those Lakeflow concepts are
+in play anymore — just ordinary Spark and Delta, which gives full control
+in exchange for writing the merge SQL by hand instead of delegating it.
+
+**What this did NOT turn out to require giving up:** Auto Loader is still
+the ingestion mechanism in bronze (efficient incremental file discovery
+has no good batch alternative at scale) — only the *managed pipeline
+wrapper* around it was dropped, not Auto Loader itself.
+
+---
+
+## Prerequisites (actual, not assumed)
+
+The original design assumed Azure/ADLS Gen2 throughout. The real workspace
+this was built against turned out to be **AWS-backed** (confirmed via
+`metastores summary` returning `"cloud": "aws"`), and uses Databricks'
+newer **Default Storage** model, not a classic external-location/ADLS
+setup. Concretely, what was actually provisioned:
+
+- A Unity Catalog **catalog**, created through the UI specifically — the
+  REST API/SQL path for catalog creation fails without an explicit storage
+  root under Default Storage (confirmed empirically); this is a one-time,
+  UI-only step, not part of any repeatable deploy.
+- A **schema** and a **managed volume** for source files (not an external
+  volume over ADLS/S3 — created via `databricks volumes create ... MANAGED`,
+  no separate storage credential or external location needed).
+- A second **managed volume**, `pipeline_checkpoints`, reserved for Auto
+  Loader's checkpoint only — never nested inside the source volume. (Only
+  bronze's ingestion stream has a checkpoint; silver has none — see below.)
+- A SQL warehouse, used only to run the DDL bootstrap notebook and for ad
+  hoc verification queries — not required by either pipeline task itself.
+- Databricks CLI, authenticated with a profile for the target workspace.
+
+Azure AI Document Intelligence (used by one of the two silver extraction
+engines) still needs its own Azure resource and a `platform-document-
+intelligence` secret scope if it's ever activated — see "Extraction
+engines" below. That secret scope does not exist in the workspace this was
+verified against; Document Intelligence is a documented TODO, explicitly
+out of scope for now, not implemented-but-broken.
 
 ---
 
 ## Bronze Layer
 
-### Ingestion
+### What it is now
 
-- **Autoloader (`cloudFiles`)**, format = `binaryFile` — captures every file's
-  raw bytes; no structural parsing happens at this stage, by design.
-- **File-notification mode**, not directory listing — scales with files
-  arriving, not with total directory size; required for cost-efficient
-  ingestion at real volume.
-- Defined as a **Lakeflow Declarative Pipeline** (current name; formerly Delta
-  Live Tables / DLT) — streaming table, append-only semantics.
-- Checkpoint location: a unique path per pipeline inside the team's dedicated
-  Managed Volume. Never shared between pipelines. Never nested inside the
-  external volume being scanned.
+A Databricks Job task (`src/bronze/volume_to_bronze_ingestion.py`), not a
+Lakeflow pipeline. Auto Loader (`cloudFiles`, `binaryFile` format) reads
+the source volume incrementally and feeds a `foreachBatch` sink that calls
+`apply_scd2()` (`src/bronze/utils/scd2.py`) — a hand-written MERGE using
+the standard "merge_key" technique: each incoming row is staged up to
+twice (once to close an existing current row if a strictly newer version
+exists, once with a merge_key that can never match anything, forcing an
+insert for the new current row), so one atomic MERGE does both actions
+together.
 
-### Bronze table schema
+**Directory listing, not file-notification mode.** The original design
+mandated file-notification mode for cost efficiency at scale. That needs
+cloud-side event infrastructure (SQS+S3 on AWS; Event Grid on Azure) that
+was deliberately out of scope for this build — directory listing was
+accepted as the simpler, working alternative. This is a real, named
+scaling limitation, not solved here: directory listing cost grows with
+total file count, not just new arrivals. Revisit if ingestion volume
+(currently sized around 28K files) grows enough to matter.
+
+**Checkpoint:** `pipeline_checkpoints/bronze_ingest`, a managed volume
+path, never shared with any other pipeline.
+
+### `doc_id` and file-type detection
+
+`doc_id = sha256(source_path)` is computed once, in bronze, and carried
+through unchanged everywhere downstream — `source_path`, not `file_name`,
+because two different files in different folders can share a file name.
+
+File type is identified by a **path-extension regex**, not content
+signature/magic bytes as the original design specified. This is a
+deliberate reversal: the volume is a governed layer where only legitimate
+files are expected to land, so the simplicity of extension-based detection
+was judged worth the (accepted) risk that an extension could theoretically
+lie. Detection can never fail regardless of how corrupt a file's actual
+bytes are, since it's pure string matching, never a parse attempt.
+Supported types today: `pdf`, `txt` → `text`, `docx`, `pptx`, `xlsx`,
+`xls`. **`.ppt` (legacy PowerPoint) is not yet recognized** — confirmed
+live that `ai_parse_document` accepts it fine; adding it is a known,
+small follow-up (a regex entry plus an `extraction.yml` default), not yet
+done.
+
+A team can restrict bronze's own capture to a subset of these types via
+`src/bronze/config/ingestion_scope.yml` (`allowed_file_types`, null =
+capture everything, the default). This is a different concern from
+extraction support: it's "does this team even want this type in their
+corpus," independent of whether any engine could handle it.
+
+### Bronze table schema (`bronze_documents`)
 
 ```
-content                    binary    -- full raw file content, always captured,
-                                          regardless of file type (see rationale)
-source_path                 string
-file_name                    string
-file_size                    long
-file_modification_time       timestamp
-ingestion_timestamp           timestamp
-content_hash                  string   -- SHA-256; stable identity independent
-                                             of path or filename
-file_type                     string   -- detected from content signature/magic
-                                             bytes, NOT from file extension alone
-source_classification_tag     string   -- raw signal only (e.g. folder path);
-                                             resolved into an enforced ACL group
-                                             at silver via a join, not baked in here
-processing_status             string   -- e.g. "valid", "corrupt",
-                                             "unsupported_file_type" (content is
-                                             STILL captured in this case -- see
-                                             rationale), "no_extraction_rule_matched"
+doc_id                   string    -- sha256(source_path)
+content                  binary
+source_path              string
+file_name                string
+file_size                bigint
+file_modification_time   timestamp
+ingestion_timestamp      timestamp
+content_hash             string    -- sha256(content)
+file_type                string
+in_scope                 boolean   -- recognized type AND (no allow-list, or type is in it)
+is_deleted               boolean
+valid_from               timestamp
+valid_to                 timestamp -- NULL = current version of this path
 ```
 
-**Key rationale, worth preserving verbatim for the article/repo README:**
+No `is_current` boolean — it was in an earlier revision of this table and
+was removed. It always moved in lockstep with `valid_to IS NULL` (every
+place one was set, so was the other), which just means it was redundant,
+not a safety net. `valid_to IS NULL` is the single source of truth for
+"current" everywhere in the code.
 
-- **Every file, every type, full content, unconditionally captured.** Storage
-  is a small one-time cost; failing to capture an unsupported file type risks
-  a much larger, uncertain future cost (re-fetching from source that may have
-  moved or changed, or blocking a team's onboarding on old files). Bronze
-  judges nothing; it captures everything. All type-support policy is a
-  silver-layer decision.
-- **`file_type` is detected from actual content, not the file extension.**
-  Extensions lie (renamed files, corrupted uploads). This is the same
-  principle as using a content hash instead of trusting a path.
-- **ACL resolution is deliberately NOT baked into bronze as a literal value.**
-  Access policy changes over time (reclassification, corrected mappings).
-  Baking it into bronze would mean re-ingesting PDFs just to fix an access
-  decision. Instead: bronze captures a raw signal, a centrally-owned mapping
-  table (owned by whoever owns access policy, not the ingestion pipeline)
-  resolves it into an enforced group at silver via a join.
+**Full history retained, by design** — a path's prior versions are never
+deleted, only closed out (`valid_to` set). "Every file, every type, full
+content, unconditionally captured" from the original design still holds;
+it's just implemented via explicit SCD2 now instead of Lakeflow's managed
+streaming-table semantics.
 
-### Observability (platform-provided, zero team effort)
+### Deletion handling
 
-- **Backlog dashboard**: a standard Lakeview dashboard built on
-  `cloud_files_state(checkpoint_path)` (per-file discovery/processing state,
-  queryable SQL, available DBR 11.3 LTS+) and the Lakeflow pipeline's own
-  event log (`numFilesOutstanding`, `numBytesOutstanding` from the Streaming
-  Query Listener). Parameterized only by pipeline_id.
-- **`approximateQueueSize`** (file-notification queue depth) is the more
-  honest number in the first minutes after a bulk file drop, since
-  `numFilesOutstanding` only updates as of the last completed micro-batch.
-- **Alerting**: a Databricks SQL Alert, defined once in the shared bundle
-  template, running on a schedule (not instantaneous/real-time) against the
-  same source. A team supplies only a threshold number and a distribution
-  list/email.
-- Both dashboard and alert are definable directly inside a Declarative
-  Automation Bundle (DAB; formerly Databricks Asset Bundles) alongside the
-  pipeline itself — one deployable unit per team, not several manually wired
-  pieces.
+Auto Loader cannot see a file disappear — a confirmed, structural
+limitation of the tool (the original design's reasoning here was correct
+and is unchanged), not something file-notification mode would fix either.
+A separate script, `src/bronze/reconcile_deletions.py` (run as its own Job
+task, after `bronze_ingest`), lists the volume's current files (with
+`recursiveFileLookup=true` — **a real bug existed here**: without that
+option, every file in a subdirectory looked deleted to this script, since
+it never listed them in the first place; confirmed via an actual false
+positive during testing) and diffs against bronze's currently-active
+paths, writing a record per detected deletion to `bronze_deletion_audit`
+(append-only — **a hard requirement**: this script never writes to
+`bronze_documents` directly, and the audit table itself must never be
+updated or deleted in place once anything streams from it, confirmed by
+breaking a stream with a manual cleanup `DELETE` during testing).
+
+A deletion is modeled as **just another version event**, not a special
+"close without replacing" operation (Lakeflow's `apply_as_deletes` was
+tried and rejected for exactly this reason: it closes the old row without
+inserting a replacement, so nothing anywhere ends up with `is_deleted =
+true` actually set for downstream consumers to see). Concretely: a
+tombstone row (`is_deleted = true`, null content) flows through the exact
+same `apply_scd2()` call as a real capture, becoming the new current
+version for that path. This also means a deletion for a path bronze's own
+history shows no evidence of ever being alive is a real, meaningful
+distinction silver uses (see below) — not a hypothetical.
+
+### Bronze DDL
+
+Lives in `notebooks/00_create_tables.sql` — a single idempotent SQL
+notebook (`CREATE TABLE IF NOT EXISTS` throughout), run as the first task
+in the orchestrating job every run. Catalog/schema/volume creation is
+deliberately NOT in this notebook (see Prerequisites) — it's a one-time
+manual step, not part of the repeatable bootstrap.
 
 ---
 
 ## Silver Layer
 
-### Extraction
+### What it is now
 
-Two-tier resolution, checked in order:
-1. **Path-prefix override**, if a team has declared one for a specific
-   sub-directory (e.g. `contracts_scanned/` needs OCR, `reports_digital/`
-   doesn't).
-2. **File-type default**, if no prefix rule matches — a platform-provided
-   baseline per type, so a team with simple needs can onboard with zero
-   extraction config and just work correctly.
+`src/silver/extraction_pipeline.py`, a Databricks Job task. Reads bronze
+as a **plain batch query** filtered by a watermark
+(`ingestion_timestamp > MAX(extracted_at)` already in silver) — not a
+streaming read, and not Change Data Feed either, despite CDF having
+solved the non-append-update problem correctly. Once off Lakeflow, CDF
+turned out to be unnecessary complexity of its own: silver has
+unrestricted read access to both tables as a plain script, so a watermark
+in an ordinary column gives the same "only what's new" result without a
+checkpoint, without `enableChangeDataFeed`, and without the
+checkpoint-to-table-identity coupling that caused real problems in
+bronze. No checkpoint volume path exists for silver at all now.
 
-```yaml
-extraction:
-  defaults:
-    pdf:  "pymupdf_standard"
-    docx: "python_docx_standard"
-    xlsx: "openpyxl_standard"
-  overrides:
-    - path_prefix: "contracts_scanned/"
-      file_type: pdf
-      method: "pymupdf_ocr"
-      on_failure: "atomic"   # or "partial" -- team-declared policy per rule
-```
+### Deletion suppression
 
-- Each approved method is a **platform-owned, versioned wrapper function** in
-  a dispatch registry (`(file_type, method_name) -> function`). Adding a new
-  method later means adding one registry entry — no existing team's config
-  needs to change.
-- **`on_failure` policy — atomic is the default, partial is an explicit
-  opt-in.** Atomic means one failed page invalidates the entire document
-  (nothing partial reaches chunking) — the safer default, since a chunk from
-  page 46 with no signal that page 45 failed is silently-wrong, which is worse
-  than visibly-missing. Partial is available for teams with genuinely
-  independent sections (e.g. unrelated chapters) where one failure shouldn't
-  block everything else.
-- **`"no_extraction_rule_matched"`** (bronze `processing_status`) is now rare
-  under the two-tier model — only occurs for a genuinely unsupported file
-  type, not a missing team override.
+A deletion event for a `doc_id` silver has never recorded as alive is
+dropped before being written — there's nothing to clean up if nothing was
+ever known to exist. This is answered from **bronze's full history**
+(a plain batch read of the whole table, not just new rows — bronze is a
+different pipeline's table from silver's perspective, so this was never
+restricted even on Lakeflow). Concretely: if the only sighting bronze ever
+has for a path is a tombstone (e.g., because bronze's own history was
+reset by a full-refresh-equivalent before the file was ever captured
+alive), silver correctly produces no row for it at all, rather than a
+spurious "deleted" entry for something it never had.
 
-### The extraction checkpoint: silver_extracted_documents
+### Extraction engines — three, not a library per file type
 
-Extraction's actual output has nowhere to persist without this table --
-the original design jumped from bronze directly to chunked silver,
-silently skipping the fact that extraction and chunking are separate
-concerns needing separate checkpoints. This table is also what makes the
-content-hash deduplication rule actually implementable: without a real,
-queryable record of what's already been extracted, there's no state to
-check before deciding whether to re-run an expensive extraction call.
+The original design used `pymupdf`/`python-docx`/`openpyxl` per file
+type. That's gone, replaced by three engines, chosen per team/path via
+`src/silver/config/extraction.yml`'s existing two-tier default/override
+shape (unchanged mechanism from the original design — only the method
+*names* changed):
 
-```
-silver_extracted_documents
-├── content_hash             string   -- PK; same hash from bronze
-├── file_type                string
-├── extraction_method_used   string
-├── extraction_status        string  -- "success" | "empty" | "corrupt"
-├── full_text                string
-├── sections                 array<struct<heading: string, text: string, position: int>>
-├── error_message            string  -- nullable
-└── extracted_at             timestamp
-```
-Decoupling this from chunking's own output has a real practical benefit:
-if a chunking strategy changes later, re-chunking can read already-
-extracted text directly, without re-running extraction at all.
+- **`ai_parse_document`** (Databricks-native, the default for
+  `pdf`/`docx`/`pptx`). Verified live against the real workspace,
+  including its actual output schema (a `VARIANT`, with
+  `document.elements[]` and `error_status`) and two confirmed rejections:
+  plain text ("Unsupported file format: unknown") and xlsx ("Unsupported
+  file format: xlsx"). It's a **SQL function, not a Python library** — it
+  cannot be called from inside a per-row UDF the way the other two can;
+  it's applied as a DataFrame-level SQL expression
+  (`src/silver/utils/extraction_ai_parse_document.py`) to its own row
+  subset, with the dataframe split by resolved method before any engine
+  runs.
+- **`azure_document_intelligence`** (Azure-native, the team-configurable
+  alternative for the same file types — a regulatory/compliance
+  requirement in some regions, an extraction-quality preference in
+  others; this is the "end teams have flexibility" requirement, expressed
+  through the same override mechanism already built for path-prefix
+  extraction rules). **Currently a documented TODO, not exercised** — no
+  credentials exist in the verified workspace, explicitly out of scope
+  for now.
+- **`custom_extraction`** (`src/silver/utils/custom_extraction.py`) — a
+  narrow, explicit exception, scoped only to `xlsx`/`xls`/`text`: the
+  formats neither native service covers at all (confirmed for
+  `ai_parse_document`; believed but unverified for Document
+  Intelligence, which is a layout/OCR service, not a spreadsheet parser).
+  This is not a fallback for when the native engines fail on something
+  they're supposed to handle — it's a fixed set they were never going to
+  support. **A real pre-existing gap was fixed while building this**:
+  `.xls` (legacy binary Excel) was named as supported since bronze's
+  file-type detection was designed, but never actually implemented —
+  `openpyxl` only handles `.xlsx`. Added via `xlrd`.
 
-### Chunking
+### Cross-run extraction reuse
 
-Same two-tier default/override shape, keyed the same way as extraction.
-Approved strategies: fixed-size w/ overlap, recursive/structure-aware,
-semantic (embedding-similarity boundary detection), table-aware/row-based
-(for XLSX), heading-hierarchy split (for DOCX/structured PDFs).
+New content is checked against silver's own prior **successful**
+extractions by `content_hash` before any engine runs — a rename or a full
+path move produces the same hash, so both are covered, not a narrower
+"filename changed" special case. This is the optimization Lakeflow's
+self-reference restriction blocked entirely; off that framework, it's a
+plain batch read of `silver_documents` plus an anti-join. Deliberately
+excludes prior **failures** from being reused — a transient failure (an
+API timeout, say) must still get a fresh attempt on the next run, not be
+stuck forever; only "no successful extraction exists yet" triggers a real
+engine call. Where more than one success exists for the same hash
+(re-extracted under a different engine over time), the most recent wins.
 
-```yaml
-chunking:
-  defaults:
-    pdf:  { method: "recursive_structure_aware", chunk_size: 512, overlap: 50 }
-    docx: { method: "heading_hierarchy_split", chunk_size: 512, overlap: 50 }
-    xlsx: { method: "table_aware_row_based", chunk_size: null }
-  overrides:
-    - path_prefix: "contracts_scanned/"
-      method: "semantic_split"
-      chunk_size: 256
-      overlap: 25
-```
-
-### Silver schema — split into content and instances (critical design point)
-
-Physical chunk content and logical "a file pointed here" records are
-deliberately separated, because the same content can be referenced by more
-than one source file (a rename, a copy, a move) — see rationale below.
+### Silver table schema (`silver_documents`)
 
 ```
--- silver_chunk_content: one row per unique (content_hash, chunk_index)
-chunk_id                 string   -- deterministic hash(content_hash + chunk_index);
-                                        NOT a random UUID -- makes silver reruns
-                                        idempotent rather than duplicating rows
-content_hash               string
-chunk_text                 string
-section_heading            string   -- nullable; populated only when the method
-                                          captures document structure
-chunking_method_used       string   -- recorded PER CHUNK, not per team, since
-                                          overrides mean this varies within one
-                                          team's corpus
-extraction_method_used     string   -- same reasoning
-token_count                 int
-is_active                   boolean  -- false once no active instance references
-                                          this content (see cleanup rule below)
-
--- silver_document_instances: one row per (source_path) ever seen
-source_path                 string
-file_name                    string
-content_hash                 string  -- FK to silver_chunk_content
-ingestion_timestamp           timestamp
-file_type                     string
-resolved_acl_group            string  -- output of the bronze-tag join; if a
-                                            content_hash's instances resolve to
-                                            more than one distinct ACL group,
-                                            the MOST RESTRICTIVE wins, and the
-                                            conflict is flagged for human review
-                                            -- never silently picked either way
-is_active                     boolean
-deactivated_at                timestamp  -- nullable
+doc_id                   string
+source_path              string
+file_name                string
+file_type                string
+content_hash             string
+is_deleted               boolean
+directory_scope          string    -- see Access model below
+meta_department          string    -- see Access model below
+meta_region               string
+meta_product              string
+extraction_method_used    string
+extraction_status         string   -- "success" | "failed" (binary -- see note)
+full_text                 string
+sections                  array<struct<heading: string, text: string, position: int>>
+file_modification_time    timestamp
+ingestion_timestamp       timestamp
+extracted_at               timestamp  -- also the watermark column
 ```
 
-**Key rationale, worth preserving verbatim:**
+Current state only, one row per `doc_id` — no history here (bronze already
+keeps that). No `error_message` column — see failures table below.
+`extracted_at` (not `processed_at`, an earlier name) matches the original
+design's own naming before extraction and instance tracking were
+collapsed into one table.
 
-- **Deduplication by content hash avoids reprocessing identical content that
-  arrives under a different name/path** (a real, expected scenario — a file
-  renamed with no content change). Silver checks whether `content_hash`
-  already exists in `silver_chunk_content` before running extraction/chunking
-  again; if it does, only a new instance row is inserted.
-- **The unifying invalidation rule**: a chunk's content stays valid (and stays
-  in gold) only while at least one active instance still references it. A
-  rename, a move, and a true source deletion are the SAME event from this
-  rule's perspective — an instance stops being live, with or without a
-  replacement instance appearing.
-- **Deletion detection requires a separate, scheduled reconciliation job** —
-  Autoloader cannot natively detect that a file was removed from source; this
-  is a confirmed, structural limitation of the tool, not a gap in this design.
-  The reconciliation job (platform-owned, scheduled) lists each team's live
-  Volume contents and compares against currently-active `document_instances`
-  rows; anything active-but-missing gets `is_active = false,
-  deactivated_at = now()`. This has an inherent latency window between
-  reconciliation runs — a real, named tradeoff, not hidden.
-- **Silver-level observability**: Lakeflow `expectations` (data-quality
-  constraints declared on the pipeline) flag rows with failed extraction or
-  implausible token counts without necessarily failing the whole run; their
-  pass/fail counts land automatically in the same pipeline event log bronze's
-  dashboard already reads. A standard silver dashboard extends the bronze
-  pattern: failure rate by method, method-usage distribution, token-count
-  outliers. Same SQL Alert mechanism, reused.
+**`extraction_status` is deliberately binary here**, collapsing what the
+underlying engines can report (`empty`, `corrupt`, `no_extraction_rule_
+matched`) into "success"/"failed" — for retrieval purposes, all three
+non-success reasons mean the same practical thing (no usable text), so
+there's no reason to distinguish them on the table representing current,
+usable state. The detailed reason is NOT lost — see below.
+
+### Extraction failures (`silver_extraction_failures`)
+
+Append-only — a real history of extraction attempts, which
+`silver_documents` can't provide on its own since it's current-state-only
+(a file that fails, then fails differently, then succeeds would otherwise
+leave no trace of the failures). Holds the **granular** reason
+(`empty`/`corrupt`/`no_extraction_rule_matched`), since the three modes
+need genuinely different responses: `corrupt` means the file itself is
+bad (nothing to do); `empty` means it ran clean but found no text
+(possibly needs OCR escalation); `no_extraction_rule_matched` means a
+config gap (someone needs to add a mapping). Schema:
+
+```
+doc_id                     string
+source_path                string
+file_name                  string
+extraction_method_used     string
+extraction_status          string   -- the granular reason
+error_message               string
+extraction_attempted_at      timestamp
+```
+
+### Open problem: chart/figure extraction quality — NOT yet designed
+
+`ai_parse_document`'s output includes element `type`s beyond plain text —
+confirmed live against a real `.ppt` with charts/tables/photos:
+`title`, `text`, `table`, `figure`. Each `figure` element carries both a
+`content` field (for a chart: a raw JSON blob of data values; for a
+photo: OCR noise read off the image) and a separate `description` field
+(a clean natural-language caption in both cases). The current
+implementation (`extraction_ai_parse_document.py`) concatenates every
+element's `content` uniformly into `full_text` and **ignores
+`description` entirely** — meaning, as built today, a chart-heavy
+document's `full_text` would include raw JSON and image-OCR garbage
+instead of the much more useful captions sitting right next to them. This
+is confirmed, not hypothetical, but only against one real sample so far —
+behavior for pie charts, heatmaps, and SmartArt/"building block" diagrams
+specifically is unverified. **Two further architectural decisions are
+agreed in principle but NOT YET IMPLEMENTED**, pending more real examples:
+
+1. **Preserve the raw `ai_parse_document` VARIANT verbatim**, in
+   `silver_documents` itself, as the source of truth for everything
+   downstream. The reasoning: it's a paid, per-document call, so throwing
+   away structure we didn't initially know we'd need means paying again
+   to get it back. `full_text`/`sections` should be interpreted outputs,
+   not the only thing preserved.
+2. **Split `silver_documents` into two tables** — a narrower
+   `silver_documents` holding identity/lifecycle/scope/metadata plus
+   which engine ran, whether it succeeded, and the raw output verbatim;
+   and a new `silver_document_extracts` (one row per *element*, not per
+   document) holding the interpreted, retrieval-ready representation —
+   where every chart/table/figure judgment call lives, rebuildable from
+   the stored raw output for free, without re-paying for extraction, as
+   retrieval quality work evolves. This generalizes bronze/silver's own
+   "capture everything, judge nothing, defer interpretation" split one
+   layer deeper, applied to extraction's own output.
+
+Do not build either of these without re-reading this section for the
+latest status — they were explicitly agreed as directionally correct but
+deliberately not implemented pending real chart examples (pie, bar,
+heatmap, building-block diagrams) to verify the parsing strategy against,
+rather than one generic sample.
+
+---
+
+## Access / Governance model — redesigned, not yet implemented
+
+The original design baked a single `resolved_acl_group` value into gold
+at index-build time, resolved once via a join against a bronze-tag
+mapping table. That model has a structural flaw that only surfaces when a
+*policy* changes after documents are already indexed: because nothing
+ever re-visits an already-written row, a permission tightened after the
+fact would never propagate to already-indexed content — not a lag that
+eventually catches up, a permanent gap, since nothing downstream reacts to
+a mapping-table edit on its own. The replacement model:
+
+### Never store a resolved permission — only stable identity
+
+Documents carry a **stable label**, never a resolved group:
+`access_data_classification` was considered and explicitly rejected in
+favor of not storing a classification value on the document at all;
+instead, the stable identity carried per document/chunk is just
+**scope** — `source_path` (file-level) and `directory_scope` (first path
+segment under the volume root, computed properly — not the earlier,
+buggy "immediate parent folder" approach, which breaks for anything
+nested more than one level deep or sitting at the volume root).
+
+### Resolution happens live, at query time, never baked in
+
+A separate, governance-owned table, `access_scope_mapping`
+(`scope_type` ∈ `volume`/`directory`/`file`, `scope_value`, `label_type`,
+`mapped_groups`, `updated_at`) maps a scope to the groups currently
+allowed to see it. **The platform owns this table's existence and
+schema; governance owns its rows — it is never written by bronze or
+silver code.** At retrieval time (not yet built), for a given chunk: check
+for a `file`-scoped row matching `source_path` first (most specific),
+then a `directory`-scoped row matching `directory_scope`, then fall back
+to a `volume`-scoped default — same most-specific-wins cascade already
+used by `resolve_extraction_method()`, reused rather than reinvented.
+Whichever row matches, run `is_account_group_member(group)` for each
+group in `mapped_groups`, **live, as the actual requesting user via
+on-behalf-of-user (OBO) execution** — not a cached value. This is the
+only way a policy change (tightening or loosening access) takes effect
+for every document instantly, old and new alike, with zero backfill.
+
+On-behalf-of-user execution is still the mechanism (unchanged from the
+original design's own conclusion) — but it now gates WHICH GROUPS TO
+CHECK via the live mapping table, not a pre-resolved value. **A real,
+load-bearing precondition**: `is_account_group_member()`/`current_user()`
+only reflect the actual end user if the query genuinely executes under
+that person's identity (Model Serving with OBO authorization, a
+Databricks App running as the viewer, a Genie space) — a shared service
+principal that merely *knows* the user's name as a string does not
+satisfy this, and would silently check the wrong identity's group
+membership with no obvious error.
+
+### Three-tier hierarchy, chosen deliberately
+
+Volume → directory → file, chosen over volume-only after explicit
+discussion: volume-only is simpler and matches this platform's existing
+per-team-volume tenancy boundary, but can't express "this one file (or
+this one subfolder) needs tighter/looser access than the rest of the
+team's data" — which is a real, named requirement, not hypothetical.
+Chunk-level access was explicitly considered and rejected: no identified
+use case needs showing part of a file to one audience and withholding
+another part from the same audience within this platform's scope.
+
+### Metadata vs. access — two different label types, two different mechanisms
+
+A second kind of label exists — `meta_department`/`meta_region`/
+`meta_product` (`src/metadata/config/source_metadata.yml`) — manual,
+per-team constants used purely to narrow retrieval relevance. These are
+NOT security-relevant and deliberately do NOT go through
+`access_scope_mapping`/live group resolution at all: applying the heavier
+mechanism to a plain facet would be unnecessary overhead for no real
+benefit, and conflating the two risks a dangerous mistake (a security
+label being treated as if it were just a relevance filter, or vice
+versa). Kept structurally separate for exactly that reason.
+
+---
+
+*** Everything from here down ("Gold Layer" onward) is the ORIGINAL
+design, UNCHANGED since before bronze/silver were rebuilt, NOT
+reconciled against anything above, and NOT verified against a real
+workspace. Read it as "the plan as it stood before this revision,"
+not as current fact — in particular, gold's schema still describes
+`resolved_acl_group` as a stored column, which directly contradicts the
+Access/Governance model above and must be resolved (almost certainly:
+drop it, carry `directory_scope`/`source_path` forward instead, same as
+silver) before gold is actually built. ***
 
 ---
 
@@ -294,10 +529,10 @@ file_name                     string
 content_hash                  string    -- traceability back to silver/bronze
 section_heading                string    -- nullable
 
-resolved_acl_group             string   -- THE query-time enforcement column;
-                                              filtered against the requester's
-                                              group membership as a pre-filter
-                                              on search, not a post-hoc check
+resolved_acl_group             string   -- SEE WARNING ABOVE: this contradicts
+                                              the redesigned access model and
+                                              needs replacing with directory_scope/
+                                              source_path before this is built
 chunking_method_used            string    -- carried forward, useful for debugging
 extraction_method_used          string
 ```
@@ -315,9 +550,10 @@ extraction_method_used          string
   design is meant to prevent.
 - **Vector index config is thin by design**: only `chunk_id` (primary key)
   and `embedding_vector` (vector source) need declaring; every other gold
-  column becomes automatically available as filterable/returnable metadata,
-  `resolved_acl_group` included. The governance work is already done by the
-  time gold exists; the index just serves it.
+  column becomes automatically available as filterable/returnable metadata.
+  The governance work is already done by the time gold exists; the index
+  just serves it — though which column(s) carry that governance signal
+  needs updating per the warning above.
 - **Index scoping is per-team, not a preference — it's forced.** A vector
   index has one fixed dimensionality tied to one embedding model. Once a team
   can choose its own model, per-team indexing is the necessary consequence,
@@ -332,6 +568,31 @@ extraction_method_used          string
   operational discipline (a real production observation window before
   decommissioning), not new algorithmic logic.
 
+### Chunking (not built; strategy choice unaffected by the extraction rework above, but INPUT shape is)
+
+Same two-tier default/override shape as extraction. Approved strategies:
+fixed-size w/ overlap, recursive/structure-aware, semantic
+(embedding-similarity boundary detection), table-aware/row-based (for
+XLSX), heading-hierarchy split (for DOCX/structured PDFs). **This was
+designed assuming silver hands chunking a flat `sections` array per
+document.** Once the chart/figure extraction-quality problem above is
+resolved (likely via `silver_document_extracts`, one row per element),
+chunking's actual input shape will be richer than this section assumed —
+revisit this section together with that work, not independently.
+
+```yaml
+chunking:
+  defaults:
+    pdf:  { method: "recursive_structure_aware", chunk_size: 512, overlap: 50 }
+    docx: { method: "heading_hierarchy_split", chunk_size: 512, overlap: 50 }
+    xlsx: { method: "table_aware_row_based", chunk_size: null }
+  overrides:
+    - path_prefix: "contracts_scanned/"
+      method: "semantic_split"
+      chunk_size: 256
+      overlap: 25
+```
+
 ---
 
 ## Retrieval and Serving
@@ -339,34 +600,18 @@ extraction_method_used          string
 **Naming note:** Databricks Vector Search has been renamed **AI Search** in
 current documentation — same product, referenced as AI Search from here on.
 
-### Two layers of access control — only one is automatic
+### Access enforcement at query time — SEE WARNING ABOVE
 
-- **Coarse-grained (automatic):** the index itself is a Unity Catalog object.
-  UC grants determine whether a calling principal can query the index at all
-  — inherited for free, same as everything else in gold.
-- **Fine-grained (NOT automatic):** whether a specific *row* within an index a
-  principal can query is one they're actually allowed to see — the
-  `resolved_acl_group` filter designed into gold. This must be explicitly
-  applied at query time; it does not happen just because the column exists.
-
-### Enforcement mechanism — locked decision
-
-**On-behalf-of-user (OBO) execution is the default**, for any request with a
-real, signed-in end-user identity. The query runs as that actual user, so
-Unity Catalog checks their real, centrally-managed permissions directly —
-the same source of truth used everywhere else in this platform. This avoids
-a second, informal copy of access logic living inside application code that
-can silently drift out of sync with the official UC record over time.
-
-**A server-side-verified explicit filter** (`filters='resolved_acl_group IN
-(...)'`) is the fallback, used only where no real end-user identity exists in
-the request context — a scheduled batch job, an automated report with nobody
-"logged in." In this case, the filter value must come from a trusted,
-server-verified lookup of what that specific process is authorized to touch
-— **never accepted as a value the caller supplies directly.** This is the
-same info-vs-authority distinction underlying every governance decision
-elsewhere in this design: a request should never be trusted to state its own
-authorization.
+The original text here described filtering on a stored `resolved_acl_group`
+column. Replace with: the agent/serving layer resolves, live, which
+`access_scope_mapping` rows apply to each candidate chunk's
+`source_path`/`directory_scope` (most-specific-wins), checks
+`is_account_group_member()` for the current OBO-authenticated user against
+each candidate's mapped groups, and builds the AI Search filter from the
+resulting allowed-scope-value list — never from a value stored in the
+index itself. See the Access/Governance section above for the full
+mechanism; it was designed in enough detail to implement directly once
+gold/retrieval work begins.
 
 ### A concrete operational risk, worth an explicit guard
 
@@ -390,6 +635,12 @@ meaning, not precise tokens, and two distinct IDs can sit close together in
 that space. Sparse (keyword-based, e.g. BM25) catches exact-term matches
 dense retrieval can blur past. AI Search supports hybrid natively via
 `query_type`, combining both in one call.
+
+This connects directly to the still-open chart/figure problem above: a
+chart's raw data values are exactly the kind of content dense retrieval
+alone would serve poorly — a user searching for a specific number needs
+sparse/keyword matching against the preserved raw values, not just
+semantic similarity against a natural-language caption.
 
 Same two-tier pattern as extraction and chunking: hybrid is the default;
 a team can override toward pure dense for content where exact terms
@@ -427,12 +678,11 @@ latency and cost, not a simplification to skip.
 
 ### Retrieval config — keyed by endpoint, not by path or file type
 
-Extraction, chunking, and embedding are all keyed by path-prefix or file
-type — properties of the document being ingested. Retrieval has no document
-at query time, only a request hitting a serving endpoint, so that key
-doesn't apply here. What actually varies is the **use case consuming
-retrieval**, not the source content — so overrides are keyed by
-`endpoint_name` instead.
+Extraction and chunking are keyed by path-prefix or file type — properties
+of the document being ingested. Retrieval has no document at query time,
+only a request hitting a serving endpoint, so that key doesn't apply here.
+What actually varies is the **use case consuming retrieval**, not the
+source content — so overrides are keyed by `endpoint_name` instead.
 
 ```yaml
 retrieval:
@@ -456,45 +706,31 @@ doesn't have to map 1:1 to a single application — a fast, narrow-`top_k`
 endpoint for a latency-sensitive chat bot and a wider, higher-rerank endpoint
 for a research tool can both query the same underlying vectors, since the
 index itself doesn't change, only how a given application chooses to search
-it. Same two-tier resolution logic as everywhere else. Mosaic AI Model
-Serving endpoints are themselves a definable resource inside a Declarative
-Automation Bundle, alongside the pipeline, dashboard, and index — one more
-config block in the same bundle a team already deploys, not a new,
-separately-managed artifact.
-
+it. Same two-tier resolution logic as everywhere else.
 
 1. Receive query + calling identity (real user via OBO, or service principal
    for the fallback case).
 2. **Query rewrite** — transform raw input into an optimized search query.
 3. Embed the rewritten query using the model matching the target index —
    verified per the guard above, not assumed.
-4. **Hybrid search** (default), wide retrieval `top_k` (e.g. 20), with the
-   OBO or verified-filter access control applied.
+4. **Hybrid search** (default), wide retrieval `top_k` (e.g. 20), with
+   access enforcement applied per the Access/Governance section above.
 5. **Rerank**, trim to final `top_k` (e.g. 5).
 6. Return `chunk_text` plus the citation fields deliberately kept in gold —
    `source_path`, `file_name`, `section_heading` — so every answer can cite
    exactly where it came from.
 
-Every knob above — hybrid vs. dense, both `top_k` values, rerank on/off,
-query rewriting on/off — is team-configurable with a platform default, the
-same two-tier shape used throughout this design, since retrieval quality
-genuinely varies by domain the same way extraction and chunking do.
-
 ### Where this runs
 
 A **Mosaic AI Model Serving** endpoint wrapping query-embedding, the AI
 Search call, reranking, and final generation as one deployed unit — not
-logic scattered across an external application. Instrumented with **MLflow
-tracing** on every call, which is also what gives the still-undesigned
-evaluation harness something real to run against.
+logic scattered across an external application, and specifically one
+that supports genuine on-behalf-of-user execution (a hard requirement of
+the Access/Governance section above, not optional). Instrumented with
+**MLflow tracing** on every call, which is also what gives the still-
+undesigned evaluation harness something real to run against.
 
 ---
-
-## Locked so far — end to end
-
-Bronze → Silver → Gold → Retrieval/Serving, from a PDF landing in ADLS Gen2
-to a governed vector, to an access-controlled, cited answer — with every
-real decision's reasoning captured above.
 
 ## Evaluation and Monitoring
 
@@ -512,20 +748,9 @@ category                  string
 review real production traces (already captured via serving-layer tracing)
 and provide feedback — approve, correct, flag. That feedback becomes a
 *candidate* golden-set entry, never auto-merged: a required human approval
-step promotes it into the actual enforced set. This matters because the
-golden dataset is the thing blocking production deploys, not just a
-reference — a single mistaken piece of reviewer feedback flowing straight
-through, unreviewed, could wrongly block a good deploy or wave through a bad
-one. Delta-backed and versioned, same as everything else in this platform,
-for a real audit history of what "golden" meant at any point in time.
+step promotes it into the actual enforced set.
 
 ### Scorers
-
-Current MLflow behavior: **without** `expected_answer`, available built-in
-judges are `chunk_relevance`, `groundedness`, `relevance_to_query`, `safety`,
-`guideline_adherence`. **With** `expected_answer` present, two more become
-available: `context_sufficiency` and `correctness` — a concrete, real reason
-to push teams toward including expected answers wherever possible.
 
 ```yaml
 evaluation:
@@ -533,122 +758,51 @@ evaluation:
   scorers:
     default: [chunk_relevance, groundedness, relevance_to_query, safety, guideline_adherence]
     with_ground_truth: [context_sufficiency, correctness]
-    custom: []   # team-registered custom LLM judges or code-based scorers
+    custom: []
   thresholds:
     correctness: 0.85
     groundedness: 0.90
     safety: 1.0
 ```
 
-Same two-tier default/override shape as everywhere else: platform-provided
-default judge set, team can register a custom judge for domain-specific
-checks (e.g. verifying a policy-ID citation format).
-
 ### The gate — one mechanism, reused everywhere
 
 `mlflow.genai.evaluate()` runs against the golden dataset as a CI/CD step
 before any `--target prod` deploy is allowed. Every scorer's aggregate score
 is checked against team-configured thresholds; any miss blocks the deploy.
-This is **one gate, not several** — reused identically for initial
-onboarding, extraction/chunking config changes, embedding-model migrations,
-and retrieval config changes. Anything that could affect answer quality goes
-through it.
 
 ### Production monitoring
 
-**Must be asynchronous, never inline with a live request.** Each judge call
-is itself a real LLM invocation; stacking several onto every live response
-would make users wait on judging before seeing their answer. Monitoring is a
-separate, scheduled batch job reading already-logged traces after the fact —
-decoupled entirely from what the user experiences. This is the concrete
-mechanism satisfying "drift detection on embeddings and retrieval quality
-over time" from the original reference architecture: the same judges used
-for the pre-deployment gate, reused on a schedule against sampled production
-traffic — no separate monitoring system to build.
-
-**Sampling strategy, not 100% coverage** — judging every request scales
-judge-call cost directly with traffic volume:
-- **Stratified baseline sampling** (e.g. 5–10%) across categories and ACL
-  groups, so monitoring doesn't only ever see the most common query type and
-  miss a problem in a rarer, high-stakes category.
-- **Always-evaluate triggers**, bypassing sampling entirely: a user
-  thumbs-down, a flagged response, an unusually long or short generation (a
-  cheap proxy for something having gone wrong).
-- Sample rate is a direct, real cost lever — tighter production visibility is
-  an explicit tradeoff against ongoing judge-call spend, connecting directly
-  to the still-open cost-governance item.
-
-**Differentiated response to a threshold breach, since production traffic
-already happened and can't be "blocked" the way a deploy can:**
-- **Safety breaches** — near-immediate alerting, reusing the same SQL-Alert
-  mechanism from bronze, at effectively zero tolerance.
-- **Correctness/groundedness drift** — a trend signal for a dashboard, not an
-  immediate page. A single dip may be noise; only a sustained trend is
-  actionable.
-
-**Dashboard** — same zero-effort, platform-owned pattern as bronze and
-silver: score trends per judge over time, broken down by category and by
-which serving endpoint (tying back to the endpoint-keyed retrieval config)
-the trace came from.
+Asynchronous, never inline with a live request — a separate, scheduled
+batch job reading already-logged traces after the fact. Stratified
+sampling (5-10%) plus always-evaluate triggers (thumbs-down, flagged
+response, unusually short/long generation). Safety breaches get
+near-immediate alerting; correctness/groundedness drift is a trend signal,
+not an immediate page.
 
 ---
-
-## Locked so far — end to end
-
-Bronze → Silver → Gold → Retrieval/Serving → Evaluation/Monitoring, from a
-PDF landing in ADLS Gen2 to a governed vector, to an access-controlled,
-cited answer, to a continuously monitored quality signal — with every real
-decision's reasoning captured above.
 
 ## Cost Governance and Chargeback
 
-### Attribution mechanism — automatic, not team-configured
+### Attribution mechanism
 
-**Naming note:** the current mechanism is `usage_policy_id`, which replaced
-the now-deprecated `budget_policy_id` — same kind of naming shift as AI
-Search and Declarative Automation Bundles noted elsewhere in this doc.
+Every serverless resource a team's bundle deploys is tagged with the
+team's `usage_policy_id` as part of the shared bundle template itself.
+Source of truth: `system.billing.usage`, queryable directly — no custom
+cost-tracking system to build.
 
-Every serverless resource a team's bundle deploys — Lakeflow pipeline, SQL
-warehouse, AI Search index, Model Serving endpoint — is tagged with the
-team's `usage_policy_id` **as part of the shared bundle template itself**,
-the same way ACL bindings and checkpoint paths already are. Left as a
-team-remembered convention instead, tagging would degrade the way any
-unenforced convention does — inconsistently, and unreliable exactly when it
-matters most.
+### Cost visibility at the point of decision
 
-Source of truth: Databricks' built-in `system.billing.usage` system table —
-DBU consumption already captured with tags, workspace, and resource
-identifiers, queryable directly. No custom cost-tracking system to build;
-the chargeback dashboard is a Lakeview dashboard querying this table grouped
-by `usage_policy_id`, same zero-effort pattern as every other dashboard in
-this design.
-
-### Cost visibility at the point of decision, not just after the fact
-
-A real design principle worth stating explicitly: cost governance done well
-makes the cost consequence visible at the exact point a team makes the
-choice that causes it, not only in a retrospective report. Every layer
-locked above has at least one knob with a real, attributable cost shape:
-
-- **Bronze** — unconditional full-content capture for every file was a
-  deliberate tradeoff (cheap now, avoids expensive re-fetching later);
-  surfaced as raw storage volume per team on the dashboard, so the tradeoff
-  stays visible.
-- **Silver** — OCR costs meaningfully more than standard extraction;
-  semantic chunking (itself an embedding-model call) costs more than
-  fixed-size. A team's path-prefix overrides have direct, attributable cost
-  — one more reason those choices are explicit config, not a black box.
-- **Gold** — embedding generation is the single biggest line-item risk,
-  especially during a migration backfill; the blue-green re-embedding
-  process should have cost estimated *before* a team commits, not discovered
-  after. Index-serving DBU cost is charged by the hour an endpoint runs
-  regardless of query volume — making "one index, many endpoints" a direct
-  cost optimization, not just an architectural convenience.
-- **Retrieval** — query rewriting and reranking are small per-request LLM
-  costs, negligible individually, multiplied at production volume; shown
-  per-endpoint, tied to the same `endpoint_name` key retrieval config uses.
-- **Evaluation** — production monitoring's sample rate is the same
-  quality-visibility lever from the previous section, seen from the cost
-  side rather than a new fact.
-
----
+- **Bronze** — unconditional full-content capture is a deliberate
+  tradeoff (cheap now, avoids expensive re-fetching later).
+- **Silver** — this is now the most cost-relevant layer in the whole
+  platform: `ai_parse_document` and Azure Document Intelligence are both
+  **paid, per-document calls**, which is exactly why cross-run reuse by
+  content_hash and the agreed (not-yet-built) raw-variant-preservation
+  both matter directly for cost, not just for correctness — paying once
+  per unique piece of content, never paying again to re-derive something
+  already extracted, is the actual cost model now, not a nice-to-have.
+- **Gold** — embedding generation is the single biggest line-item risk
+  during a migration backfill.
+- **Retrieval** — query rewriting and reranking are small per-request
+  costs, multiplied at production volume.
