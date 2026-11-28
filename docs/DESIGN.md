@@ -556,12 +556,17 @@ group_key            string    -- the natural grouping/chunking unit: ai_parse_d
                                 --   (custom_parsing xlsx/xls), NULL otherwise. Generic
                                 --   across engines by design, not pptx/pdf-specific.
 element_id           int       -- id WITHIN THIS PARSE ONLY -- NOT stable across
-                                --   re-parses, never a merge key (see below)
-position             int       -- reading-order position within group_key
-element_type         string    -- "title"|"text"|"section_header"|"page_footer"|"table"|
-                                --   "figure" (ai_parse_document); "row" (custom_parsing);
+                                --   re-parses, never a merge key (see below). NULL for a
+                                --   row synthesized by sticky-header carry-forward (below)
+                                --   -- the signal it wasn't reported by ai_parse_document.
+position             int       -- reading-order position within group_key. -1 for a
+                                --   carry-forward row (sorts first within its group).
+element_type         string    -- "title"|"text"|"section_header"|"page_footer"|
+                                --   "page_header"|"page_number"|"table"|"figure"
+                                --   (ai_parse_document); "row" (custom_parsing);
                                 --   "page_text" (azure_document_intelligence)
-element_role         string    -- "body" | "page_context" (page_footer -> page_context;
+element_role         string    -- "body" | "page_context" (title, section_header,
+                                --   page_footer, page_header, page_number -> page_context;
                                 --   speaker notes will too, once that extractor exists)
 raw_content          string    -- verbatim `content`, unmodified
 description          string    -- verbatim `description`, NULL where not applicable
@@ -588,6 +593,45 @@ in `document_extracts.py`, a small deterministic Python transform, same
 category of Python use as `custom_parsing`'s spreadsheet reads — not an
 engine call); anything else is `"plain_text"` — `description` and
 `raw_content` concatenated.
+
+**`element_role` and sticky-header carry-forward — researched against
+production practice, not invented.** `element_role` buckets
+`element_type` into `"page_context"` (`title`, `section_header`,
+`page_footer`, `page_header`, `page_number`) and `"body"` (everything
+else). The marginalia trio is unambiguous: `page_number` alone was 117
+of ~440 sampled elements — more common per-slide than real body text —
+and embedding running boilerplate like that is pure noise, a false-
+keyword-match risk, not signal. `title`/`section_header` are different:
+they're real content, just not chunkable on their own — a standalone
+`"Quarterly Revenue Review"` row with nothing else is a useless chunk,
+and worse, severs the title from the content it labels.
+
+The fix, confirmed against production practice (Unstructured.io's
+`chunk_by_title`, which closes a chunk only at the *next* title, not at
+every slide boundary; a production `attach_headings` pattern that
+carries the latest heading across pages lacking one) over the
+alternative of resetting at every slide boundary: a slide/group missing
+its own `title`/`section_header` gets **one additional row**, carrying
+the nearest *preceding* one's text forward (by `position`, within the
+same `doc_id`) — **not a new column**. `element_id IS NULL` is the
+signal a row is synthesized this way rather than reported by
+`ai_parse_document` — every genuine element has a real id; nothing
+`_carry_forward_headers` fabricates does. Verified live on a real
+18-slide deck: slide 4 (no title of its own) correctly inherited
+"Customer Growth" from slide 3; slides 7–10 all correctly inherited
+"Technology Investments" from slide 6; every real title stayed
+correctly attached to its own slide. 46 `title` rows and 45
+`section_header` rows were synthesized this way across the current
+test corpus.
+
+This keeps gold's job exactly as stateless as intended: read one
+`group_key`, its title/section_header row (if any has appeared anywhere
+earlier in the document) is already sitting right there, real or
+carried — no cross-slide lookup needed downstream. Only `ai_parse_document`-
+sourced rows participate — `custom_parsing`/`azure_document_intelligence`
+never produce a `title`/`section_header`-typed element at all, so
+`shred_sections` has no equivalent logic and nothing needs to special-case
+around it.
 
 **Incrementality** — candidates are `silver_documents` rows with
 `parsed_at > watermark` (watermark = `MAX(extracted_at)` in
