@@ -231,7 +231,7 @@ manual step, not part of the repeatable bootstrap.
 
 `src/silver/extraction_pipeline.py`, a Databricks Job task. Reads bronze
 as a **plain batch query** filtered by a watermark
-(`ingestion_timestamp > MAX(extracted_at)` already in silver) — not a
+(`ingestion_timestamp > MAX(parsed_at)` already in silver) — not a
 streaming read, and not Change Data Feed either, despite CDF having
 solved the non-append-update problem correctly. Once off Lakeflow, CDF
 turned out to be unnecessary complexity of its own: silver has
@@ -240,6 +240,39 @@ in an ordinary column gives the same "only what's new" result without a
 checkpoint, without `enableChangeDataFeed`, and without the
 checkpoint-to-table-identity coupling that caused real problems in
 bronze. No checkpoint volume path exists for silver at all now.
+
+**Naming note**: every "extraction"-named column/table was renamed to
+"parse" (`extraction_status` → `parse_status`, `extraction_method_used`
+→ `parsing_method_used`, `extracted_at` → `parsed_at`,
+`silver_extraction_failures` → `silver_parse_failures`) — "parsing" is
+the more accurate term for what these three engines actually do, and
+the rename was applied everywhere at once rather than left half-migrated.
+
+### Batching and oversized-file guardrails
+
+Two guardrails exist from the start, not added after a real 28K-file run
+exposed a problem — both driven by `src/silver/config/extraction.yml`,
+not CLI args, since they're per-team tuning, not pipeline wiring:
+
+- **`batch_size` (default 200)**: candidate `doc_id`s for a run are
+  collected to the driver (just the key, not content — cheap even at
+  28K+ rows) and chunked into groups of this size; each chunk is
+  re-read from bronze with full content and processed (and merged into
+  silver) independently. Memory stays flat regardless of how many rows
+  the watermark picks up in one run — an initial full-volume backfill
+  runs as ~140 sequential batches within one job run, not one
+  dataframe operation holding every new file's bytes at once.
+- **`max_file_size_mb` (default 100)**: a file above this size never
+  reaches any extraction engine — zero parsing cost. It's written
+  straight to `silver_documents` with `parse_status = "SKIPPED_MAX_SIZE"`.
+  Verified live (a 105MB dummy PDF correctly skipped, zero engine calls).
+  The watermark alone would never look at it again once its `parsed_at`
+  is set — intentional until an operator raises `max_file_size_mb`, at
+  which point it must become eligible again on the next run regardless
+  of watermark. That reconsideration is a second, always-run candidate
+  query (bronze rows currently marked `SKIPPED_MAX_SIZE` in silver whose
+  *current* `file_size` fits the *current* threshold), not a special
+  case triggered by detecting a config change.
 
 ### Deletion suppression
 
@@ -293,6 +326,23 @@ shape (unchanged mechanism from the original design — only the method
   file-type detection was designed, but never actually implemented —
   `openpyxl` only handles `.xlsx`. Added via `xlrd`.
 
+**Speaker notes are a separate concern from all three engines above —
+confirmed live, not assumed.** A test `.pptx` with a populated speaker
+note was run through `ai_parse_document`: the note was completely
+absent from the output, which only contained the slide's rendered
+`title`/`text` elements. `ai_parse_document` is a vision/layout model
+over rendered slide canvas; speaker notes live in a separate OOXML part
+it never touches, regardless of which engine handles the slide body.
+**Agreed, not yet implemented**: a `python-pptx`-based notes extractor
+runs *alongside* whichever engine is chosen for the slide body (not
+instead of it, and not as a fourth engine choice in `extraction.yml` —
+every `.pptx`/`.ppt` file needs both). Also flagged, not yet decided:
+speaker notes are presenter-only commentary, sometimes explicitly not
+meant for whoever the slide was shown to, and the platform has no
+sub-document ACL granularity — indexing a note with the same visibility
+as the slide body it annotates is a conscious decision to make, not a
+default to fall into.
+
 ### Cross-run extraction reuse
 
 New content is checked against silver's own prior **successful**
@@ -305,7 +355,9 @@ excludes prior **failures** from being reused — a transient failure (an
 API timeout, say) must still get a fresh attempt on the next run, not be
 stuck forever; only "no successful extraction exists yet" triggers a real
 engine call. Where more than one success exists for the same hash
-(re-extracted under a different engine over time), the most recent wins.
+(re-extracted under a different engine over time), the most recent wins
+— `raw_parsed_data` is carried forward with it, not nulled out, since a
+reused extraction is the same `ai_parse_document` output as before.
 
 ### Silver table schema (`silver_documents`)
 
@@ -320,31 +372,44 @@ directory_scope          string    -- see Access model below
 meta_department          string    -- see Access model below
 meta_region               string
 meta_product              string
-extraction_method_used    string
-extraction_status         string   -- "success" | "failed" (binary -- see note)
-full_text                 string
-sections                  array<struct<heading: string, text: string, position: int>>
-file_modification_time    timestamp
-ingestion_timestamp       timestamp
-extracted_at               timestamp  -- also the watermark column
+parsing_method_used       string
+parse_status               string   -- "success" | "failed" | "SKIPPED_MAX_SIZE" (see note)
+full_text                  string
+sections                   array<struct<heading: string, text: string, position: int>>
+raw_parsed_data             variant  -- ai_parse_document's full response, verbatim; NULL for the two UDF engines
+file_modification_time      timestamp
+ingestion_timestamp         timestamp
+parsed_at                    timestamp  -- also the watermark column
 ```
 
 Current state only, one row per `doc_id` — no history here (bronze already
 keeps that). No `error_message` column — see failures table below.
-`extracted_at` (not `processed_at`, an earlier name) matches the original
-design's own naming before extraction and instance tracking were
-collapsed into one table.
 
-**`extraction_status` is deliberately binary here**, collapsing what the
-underlying engines can report (`empty`, `corrupt`, `no_extraction_rule_
-matched`) into "success"/"failed" — for retrieval purposes, all three
-non-success reasons mean the same practical thing (no usable text), so
-there's no reason to distinguish them on the table representing current,
-usable state. The detailed reason is NOT lost — see below.
+**`parse_status` is mostly binary, plus one explicit skip state.** The
+underlying engines can report `empty`, `corrupt`, `no_extraction_rule_
+matched` — collapsed to "success"/"failed" here, since for retrieval
+purposes all three non-success reasons mean the same practical thing (no
+usable text); the detailed reason is NOT lost, see failures table below.
+`SKIPPED_MAX_SIZE` is kept as its own distinct value rather than folded
+into "failed" — it isn't a failure, it's a deliberate, reversible skip
+(see Batching and oversized-file guardrails above), and collapsing it
+into "failed" would make it indistinguishable from a real parse error
+when deciding whether a file is worth re-examining.
 
-### Extraction failures (`silver_extraction_failures`)
+**`raw_parsed_data` preserves `ai_parse_document`'s full `VARIANT`
+response verbatim** — this closes one of the two items that were
+"agreed in principle, not implemented" below (the second, splitting into
+`silver_document_extracts`, is still open). It's a paid, per-document
+call; preserving the raw structure means `full_text`/`sections` can be
+re-derived later — e.g. once figure-element handling is redesigned —
+without re-paying for extraction. NULL for `azure_document_intelligence`
+and `custom_extraction`, which never produce a `VARIANT` at all; NULL
+for `SKIPPED_MAX_SIZE` and skipped (deleted/out-of-scope) rows, which
+never reach an engine.
 
-Append-only — a real history of extraction attempts, which
+### Parse failures (`silver_parse_failures`)
+
+Append-only — a real history of parse attempts, which
 `silver_documents` can't provide on its own since it's current-state-only
 (a file that fails, then fails differently, then succeeds would otherwise
 leave no trace of the failures). Holds the **granular** reason
@@ -352,58 +417,100 @@ leave no trace of the failures). Holds the **granular** reason
 need genuinely different responses: `corrupt` means the file itself is
 bad (nothing to do); `empty` means it ran clean but found no text
 (possibly needs OCR escalation); `no_extraction_rule_matched` means a
-config gap (someone needs to add a mapping). Schema:
+config gap (someone needs to add a mapping). `SKIPPED_MAX_SIZE` rows are
+NOT written here — they're a deliberate skip, not an attempt that
+failed. Schema:
 
 ```
-doc_id                     string
-source_path                string
-file_name                  string
-extraction_method_used     string
-extraction_status          string   -- the granular reason
-error_message               string
-extraction_attempted_at      timestamp
+doc_id                 string
+source_path            string
+file_name              string
+parsing_method_used     string
+parse_status             string   -- the granular reason
+error_message            string
+parsed_at                 timestamp
 ```
 
-### Open problem: chart/figure extraction quality — NOT yet designed
+### Open problem: chart/figure extraction quality — investigated live against 8 real chart decks, not yet implemented
 
-`ai_parse_document`'s output includes element `type`s beyond plain text —
-confirmed live against a real `.ppt` with charts/tables/photos:
-`title`, `text`, `table`, `figure`. Each `figure` element carries both a
-`content` field (for a chart: a raw JSON blob of data values; for a
-photo: OCR noise read off the image) and a separate `description` field
-(a clean natural-language caption in both cases). The current
-implementation (`extraction_ai_parse_document.py`) concatenates every
-element's `content` uniformly into `full_text` and **ignores
-`description` entirely** — meaning, as built today, a chart-heavy
-document's `full_text` would include raw JSON and image-OCR garbage
-instead of the much more useful captions sitting right next to them. This
-is confirmed, not hypothetical, but only against one real sample so far —
-behavior for pie charts, heatmaps, and SmartArt/"building block" diagrams
-specifically is unverified. **Two further architectural decisions are
-agreed in principle but NOT YET IMPLEMENTED**, pending more real examples:
+`ai_parse_document`'s output includes element `type`s beyond plain text:
+`title`, `text`, `section_header`, `page_footer`, `table`, `figure`. The
+current implementation (`extraction_ai_parse_document.py`) still
+concatenates every element's `content` uniformly into `full_text` and
+ignores `description` entirely — unchanged from before, deliberately,
+pending the findings below being turned into a real design.
 
-1. **Preserve the raw `ai_parse_document` VARIANT verbatim**, in
-   `silver_documents` itself, as the source of truth for everything
-   downstream. The reasoning: it's a paid, per-document call, so throwing
-   away structure we didn't initially know we'd need means paying again
-   to get it back. `full_text`/`sections` should be interpreted outputs,
-   not the only thing preserved.
+**Live investigation against 8 real chart-heavy `.pptx` files** (pie,
+line, bar, thermometer, world-map, and four doughnut variants) found
+`figure.content` taking **four distinct shapes**, not the two originally
+assumed:
+
+1. **Structured JSON** (`{"title":..., "values": {Series: {Category:
+   value}}}`) — native embedded charts (pie, line, bar, thermometer-as-
+   bars, grouped-bar). Clean, reliably parseable.
+2. **Empty string** — purely decorative shapes with nothing to extract
+   (arrows, icons). `description` is the only useful signal.
+3. **Loose plain text, not JSON** (e.g. `"65% 76% 87% 43% 55%"`,
+   `"60%\n50%"`) — real but unstructured.
+4. **Literal `"..."`** — a handful of low-confidence (0.3–0.5) decorative
+   elements where the engine returns a placeholder rather than empty or
+   real content — a distinct failure shape from both empty and
+   image-OCR garbage.
+
+Confidence correlates with reliability (the `"..."`/garbage cases cluster
+low, clean JSON/empty-with-good-description cases sit at 0.9+) — a
+signal worth keeping per-element, not yet acted on.
+
+**Some chart-like values never get wrapped in a `figure` at all** — one
+doughnut template decomposed entirely into scattered `section_header`/
+`text` elements with bare percentage strings, no `figure` element
+anywhere. A rule that only looks at `figure` elements for "chart data"
+would miss this; see the slide-grain chunking decision below for why
+this stops being a problem once chunking isn't element-grain.
+
+**`page_footer` is NOT noise to drop** — reversed from an earlier,
+wrong assumption. The 8 test files happened to carry template boilerplate
+in their footers, but in real decks a footer is often genuine, low-
+cardinality context (document title, classification) that should be
+**attached to every chunk built from that page, not concatenated into
+`full_text` as prose and not dropped**. Treat `page_footer` (and any
+slide/page-level header) as page-level context metadata, a different
+role from body content entirely.
+
+**Decision: chunk `.pptx`/`.ppt` by slide (`page_id`), not a sliding
+window.** Everything relevant to one chart or figure is reliably on the
+same slide — grouping by `page_id` recovers the association lost when a
+chart decomposes into unwrapped `text`/`section_header` elements (above),
+and gives a natural place to attach page-level context (footer, and
+speaker notes once that extractor exists — see Extraction engines above)
+to every chunk from that slide. **Not yet implemented** — this is a
+chunking/assembly decision for whichever layer builds retrieval units
+(see `silver_document_extracts` below), not something `silver_documents`
+itself does.
+
+**Two further architectural decisions, one now done, one still open:**
+
+1. ~~Preserve the raw `ai_parse_document` VARIANT verbatim~~ — **DONE**:
+   `silver_documents.raw_parsed_data` (see schema above), verified live.
 2. **Split `silver_documents` into two tables** — a narrower
    `silver_documents` holding identity/lifecycle/scope/metadata plus
-   which engine ran, whether it succeeded, and the raw output verbatim;
-   and a new `silver_document_extracts` (one row per *element*, not per
-   document) holding the interpreted, retrieval-ready representation —
-   where every chart/table/figure judgment call lives, rebuildable from
-   the stored raw output for free, without re-paying for extraction, as
-   retrieval quality work evolves. This generalizes bronze/silver's own
-   "capture everything, judge nothing, defer interpretation" split one
-   layer deeper, applied to extraction's own output.
+   which engine ran, whether it succeeded, and the raw output verbatim
+   (as it does today); and a new `silver_document_extracts` (one row per
+   *element*, not per document) holding the interpreted, retrieval-ready
+   representation — where every chart/table/figure judgment call above
+   lives, rebuildable from the stored `raw_parsed_data` for free, without
+   re-paying for extraction. **This is the next piece of work.** Element
+   `id`s are assigned per-parse by `ai_parse_document` and are NOT stable
+   across a re-extraction of a new file version — a `MERGE` keyed on
+   `(doc_id, element_id)` would orphan rows when a deck's element count
+   shrinks between versions, so updates to this table must be a full
+   delete-then-insert per `doc_id`, not an incremental merge at element
+   grain. This generalizes bronze/silver's own "capture everything, judge
+   nothing, defer interpretation" split one layer deeper, applied to
+   extraction's own output.
 
-Do not build either of these without re-reading this section for the
-latest status — they were explicitly agreed as directionally correct but
-deliberately not implemented pending real chart examples (pie, bar,
-heatmap, building-block diagrams) to verify the parsing strategy against,
-rather than one generic sample.
+Do not build `silver_document_extracts` without re-reading this section
+for the latest status.
 
 ---
 

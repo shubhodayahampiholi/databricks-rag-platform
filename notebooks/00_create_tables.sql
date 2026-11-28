@@ -51,47 +51,52 @@ CREATE TABLE IF NOT EXISTS bronze_deletion_audit (
 
 -- COMMAND ----------
 
--- Silver: current state only, one row per doc_id, with extracted text
+-- Silver: current state only, one row per doc_id, with parsed text
 -- and the scope/metadata columns retrieval will eventually filter on.
--- No error_message here -- extraction failures go to
--- silver_extraction_failures instead (below), since a sparse column
--- that's only ever populated on failure doesn't belong on the table
--- representing current, usable state.
+-- raw_parsed_data preserves ai_parse_document's full VARIANT response
+-- verbatim (NULL for the custom_extraction/azure_document_intelligence
+-- paths, which never produce one) -- source of truth for re-deriving
+-- full_text/sections differently later without re-running the parser.
+-- No error_message here -- parse failures go to silver_parse_failures
+-- instead (below), since a sparse column that's only ever populated on
+-- failure doesn't belong on the table representing current, usable
+-- state.
 CREATE TABLE IF NOT EXISTS silver_documents (
-  doc_id                  STRING,
-  source_path             STRING,
-  file_name               STRING,
-  file_type               STRING,
-  content_hash            STRING,
-  is_deleted              BOOLEAN,
-  directory_scope         STRING,
-  meta_department         STRING,
-  meta_region             STRING,
-  meta_product            STRING,
-  extraction_method_used  STRING,
-  extraction_status       STRING,
-  full_text               STRING,
-  sections                ARRAY<STRUCT<heading: STRING, text: STRING, position: INT>>,
-  file_modification_time  TIMESTAMP,
-  ingestion_timestamp     TIMESTAMP,
-  extracted_at            TIMESTAMP
+  doc_id                STRING,
+  source_path            STRING,
+  file_name              STRING,
+  file_type              STRING,
+  content_hash           STRING,
+  is_deleted             BOOLEAN,
+  directory_scope        STRING,
+  meta_department        STRING,
+  meta_region            STRING,
+  meta_product           STRING,
+  parsing_method_used    STRING,
+  parse_status           STRING,
+  full_text              STRING,
+  sections               ARRAY<STRUCT<heading: STRING, text: STRING, position: INT>>,
+  raw_parsed_data        VARIANT,
+  file_modification_time TIMESTAMP,
+  ingestion_timestamp    TIMESTAMP,
+  parsed_at              TIMESTAMP
 ) USING DELTA;
 
 -- COMMAND ----------
 
--- Append-only log of extraction attempts that didn't succeed --
+-- Append-only log of parse attempts that didn't succeed --
 -- deliberately separate from silver_documents (which is current-state-
 -- only and would otherwise lose this the moment a file is re-attempted
 -- or superseded). Every attempt is kept, even repeated failures for
 -- the same file across runs -- this is a history, not a snapshot.
-CREATE TABLE IF NOT EXISTS silver_extraction_failures (
-  doc_id                   STRING,
-  source_path              STRING,
-  file_name                STRING,
-  extraction_method_used   STRING,
-  extraction_status        STRING,
-  error_message            STRING,
-  extraction_attempted_at  TIMESTAMP
+CREATE TABLE IF NOT EXISTS silver_parse_failures (
+  doc_id               STRING,
+  source_path          STRING,
+  file_name            STRING,
+  parsing_method_used  STRING,
+  parse_status         STRING,
+  error_message        STRING,
+  parsed_at            TIMESTAMP
 ) USING DELTA;
 
 -- COMMAND ----------

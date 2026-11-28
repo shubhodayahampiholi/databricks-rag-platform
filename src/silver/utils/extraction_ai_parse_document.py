@@ -11,24 +11,36 @@ be a DataFrame-level SQL expression), which is why this module operates
 on a whole DataFrame rather than one row's bytes at a time, unlike every
 sibling module here.
 
+raw_parsed_data carries ai_parse_document's full VARIANT response
+through to silver_documents untouched -- source of truth for the engine's
+actual output, so full_text/sections can be re-derived later (e.g. once
+figure-element handling is redesigned) without re-running the parser.
+
 Output schema verified empirically against this project's real
 workspace (not assumed from documentation) -- confirmed:
   - success: {"document": {"elements": [{"id", "type", "content",
     "confidence", "bbox", ...}], "pages": [...]}, "error_status": null,
-    "metadata": {...}}
+    "metadata": {"version": "2.0", ...}}
   - failure: {"document": {"elements": [], "pages": [...]},
     "error_status": [{"error_message", "page_id"}], "metadata": {...}}
   - confirmed REJECTED outright (not attempted here): plain text
     ("Unsupported file format: unknown") and xlsx ("Unsupported file
     format: xlsx") -- both are routed to custom_extraction instead.
+  - confirmed speaker notes on pptx are NOT captured at all (verified
+    against a test file with a populated notes_slide) -- this is a
+    vision/layout model over rendered slides, not an OOXML-part reader.
+    A separate python-pptx-based notes extractor is the agreed design
+    for that, run alongside whichever engine handles the slide body --
+    not yet implemented.
 
-NOT verified: documents with multiple element types (tables, images,
-multi-column layouts) -- only tested against a single-page, single
-text-element PDF. The parsing below assumes every element has a
-meaningful `content` string; a richer document may have element types
-that don't fit that assumption cleanly. Treat this as a solid first
-version for the common case, not a complete mapping of every possible
-ai_parse_document output shape.
+NOT verified: documents with tables or multi-column layouts. The
+chart/figure-element investigation (docs/DESIGN.md) found real
+variability in what `content` looks like for type="figure" -- JSON,
+empty, plain text, or a low-confidence "..." placeholder -- not yet
+reflected in the parsing below, which still treats every element's
+`content` uniformly. Treat this as a solid first version for the common
+text-element case, not a complete mapping of every ai_parse_document
+output shape.
 """
 from pyspark.sql import DataFrame
 from pyspark.sql import functions as F
@@ -38,13 +50,13 @@ _ERROR_STATUS_TYPE = "ARRAY<STRUCT<error_message:STRING,page_id:INT>>"
 
 
 def apply_ai_parse_document(df: DataFrame) -> DataFrame:
-    """Expects a `content` column; adds extraction_method_used,
-    extraction_status, full_text, sections, error_message. Leaves all
-    of df's other columns untouched."""
+    """Expects a `content` column; adds parsing_method_used, parse_status,
+    full_text, sections, error_message, raw_parsed_data. Leaves all of
+    df's other columns untouched."""
     parsed = (
-        df.withColumn("_parsed", F.expr("ai_parse_document(content)"))
-        .withColumn("_elements", F.expr(f"TRY_CAST(_parsed:document:elements AS {_ELEMENTS_TYPE})"))
-        .withColumn("_errors", F.expr(f"TRY_CAST(_parsed:error_status AS {_ERROR_STATUS_TYPE})"))
+        df.withColumn("raw_parsed_data", F.expr("ai_parse_document(content)"))
+        .withColumn("_elements", F.expr(f"TRY_CAST(raw_parsed_data:document:elements AS {_ELEMENTS_TYPE})"))
+        .withColumn("_errors", F.expr(f"TRY_CAST(raw_parsed_data:error_status AS {_ERROR_STATUS_TYPE})"))
     )
 
     parsed = (
@@ -57,14 +69,14 @@ def apply_ai_parse_document(df: DataFrame) -> DataFrame:
         )
         .withColumn("full_text", F.expr("array_join(transform(_elements, x -> x.content), '\\n\\n')"))
         .withColumn("error_message", F.expr("array_join(transform(_errors, x -> x.error_message), '; ')"))
-        .withColumn("extraction_method_used", F.lit("ai_parse_document"))
+        .withColumn("parsing_method_used", F.lit("ai_parse_document"))
     )
 
     parsed = parsed.withColumn(
-        "extraction_status",
+        "parse_status",
         F.when(F.size(F.coalesce(F.col("_errors"), F.array())) > 0, F.lit("corrupt"))
         .when(F.col("full_text").isNull() | (F.length(F.col("full_text")) == 0), F.lit("empty"))
         .otherwise(F.lit("success")),
     )
 
-    return parsed.drop("_parsed", "_elements", "_errors")
+    return parsed.drop("_elements", "_errors")

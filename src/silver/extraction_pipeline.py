@@ -3,27 +3,39 @@ Silver pipeline: bronze_documents -> silver_documents, one row per
 doc_id, current state only (no history -- bronze already keeps that).
 
 Reads bronze as a plain batch query, filtered by a watermark
-(ingestion_timestamp > MAX(extracted_at) already in silver), not a
+(ingestion_timestamp > MAX(parsed_at) already in silver), not a
 streaming read. This used to be a Change Data Feed stream, specifically
 to tolerate bronze's non-append SCD2 updates without erroring (a plain
 streaming read breaks on those outright). Once off Lakeflow, that whole
 mechanism turned out to be unnecessary complexity: silver is a plain
 script with full read access to both tables, so a watermark in a column
-we already have (extracted_at) gives the same "only what's new since
-last run" result as the streaming checkpoint did, without a checkpoint
+we already have (parsed_at) gives the same "only what's new since last
+run" result as the streaming checkpoint did, without a checkpoint
 location, without delta.enableChangeDataFeed, and without the
 checkpoint-to-table-identity coupling that broke twice during schema
 testing (DIFFERENT_DELTA_TABLE_READ_BY_STREAMING_SOURCE) -- a watermark
 column has no such hidden binding; drop and recreate a table, and it
 just reads as whatever's in the fresh one.
 
-This does NOT cover batch-size safety at volume (processing all new
-rows discovered since the watermark in one pass, with full file content
-per row) -- that's a real, separate gap, tracked as its own follow-up,
-not silently solved here.
+Batching: candidate doc_ids (not content -- just the key and the two
+columns needed to compute the candidate set) are collected to the
+driver and chunked into groups of config.batch_size (default 200).
+Each chunk is then re-read from bronze (full rows, including content)
+and run through _process_batch independently, with its own SCD1 merge.
+This keeps memory flat regardless of how many rows the watermark picks
+up at once -- an initial 28K-file backfill processes in ~140 batches of
+200 within one job run, not one all-at-once dataframe operation over
+every new row's full binary content.
 
-Run as a Databricks Job task (spark_python_task), not a notebook -- same
-reasoning as bronze/volume_to_bronze_ingestion.py.
+Oversized-file skip: files above config.max_file_size_mb (default 100)
+never reach any extraction engine -- they're written straight to
+silver_documents with parse_status "SKIPPED_MAX_SIZE" and zero parsing
+cost. The watermark alone would keep such a file from ever being looked
+at again once its parsed_at is set -- which is correct until an operator
+raises max_file_size_mb, at which point previously-skipped files that
+now fit must become eligible again regardless of watermark. That's
+handled by a second candidate query (see _reconsidered_oversized_ids)
+run every time, not by special-casing a config change.
 
 Deletion suppression: a deletion for a doc_id silver has never known to
 be alive is dropped before being written -- nothing to clean up if
@@ -44,6 +56,13 @@ is a SQL function, not a Python library, so it can't share a UDF with
 the other two -- the dataframe is routed by resolved method and split
 accordingly; see _process_batch.
 
+raw_parsed_data: ai_parse_document's full VARIANT response is carried
+through to silver_documents verbatim (see
+utils/extraction_ai_parse_document.py) -- NULL for the UDF-based engines,
+which never produce one. This is the source-of-truth preservation that
+lets full_text/sections be re-derived later without re-running the
+parser.
+
 Cross-run extraction reuse: before running any engine, new content is
 checked against silver's own prior SUCCESSFUL extractions by
 content_hash (a rename, or a full path move, produces the same hash --
@@ -53,12 +72,13 @@ being reused: a transient failure (an API timeout, say) must still get
 a fresh attempt, not be permanently stuck -- only "no successful
 extraction exists yet" triggers a real extraction call. Where more than
 one successful attempt exists for the same hash (re-extracted over time
-under a different engine), the most recent one wins.
+under a different engine), the most recent one wins, raw_parsed_data
+included.
 
-Extraction failures are logged to silver_extraction_failures (append-
-only -- a real history of attempts, which silver_documents itself
-can't give since it's current-state-only) rather than carried as a
-sparse error_message column on silver_documents itself.
+Parse failures are logged to silver_parse_failures (append-only -- a
+real history of attempts, which silver_documents itself can't give
+since it's current-state-only) rather than carried as a sparse
+error_message column on silver_documents itself.
 """
 import sys
 
@@ -105,31 +125,36 @@ EXTRACTION_SECTION_SCHEMA = ArrayType(StructType([
     StructField("position", IntegerType()),
 ]))
 
+# Shape a Python UDF can actually return -- raw_parsed_data (VARIANT) is
+# deliberately not part of this; the UDF-based engines never produce one,
+# so it's added as a literal NULL at the DataFrame level instead (see
+# udf_results below), same way unmatched_results does.
 EXTRACTION_SCHEMA = StructType([
-    StructField("extraction_method_used", StringType()),
-    StructField("extraction_status", StringType()),
+    StructField("parsing_method_used", StringType()),
+    StructField("parse_status", StringType()),
     StructField("full_text", StringType()),
     StructField("sections", EXTRACTION_SECTION_SCHEMA),
     StructField("error_message", StringType()),
 ])
+EXTRACTION_UDF_COLUMNS = ["parsing_method_used", "parse_status", "full_text", "sections", "error_message"]
 
 # error_message travels through the computation (needed for the
 # failures table) but is deliberately NOT part of SILVER_COLUMNS below
 # -- it never lands in silver_documents itself.
 EXTRACTION_RESULT_COLUMNS = [
-    "extraction_method_used", "extraction_status", "full_text", "sections", "error_message",
+    "parsing_method_used", "parse_status", "full_text", "sections", "error_message", "raw_parsed_data",
 ]
 
 SILVER_COLUMNS = [
     "doc_id", "source_path", "file_name", "file_type", "content_hash", "is_deleted",
     "directory_scope", "meta_department", "meta_region", "meta_product",
-    "extraction_method_used", "extraction_status", "full_text", "sections",
-    "file_modification_time", "ingestion_timestamp", "extracted_at",
+    "parsing_method_used", "parse_status", "full_text", "sections", "raw_parsed_data",
+    "file_modification_time", "ingestion_timestamp", "parsed_at",
 ]
 
 FAILURE_COLUMNS = [
     "doc_id", "source_path", "file_name",
-    "extraction_method_used", "extraction_status", "error_message", "extraction_attempted_at",
+    "parsing_method_used", "parse_status", "error_message", "parsed_at",
 ]
 
 
@@ -166,22 +191,28 @@ def _prior_successful_extractions(spark, silver_table):
     excluded on purpose: reusing a failed result would make a
     transient failure permanent, since nothing would ever retry it.
 
-    silver_documents has no error_message column (that lives in
-    silver_extraction_failures instead) -- a reused successful
-    extraction never has one anyway, so it's added back as a literal
-    NULL to match EXTRACTION_RESULT_COLUMNS' shape for the union below."""
-    window = Window.partitionBy("content_hash").orderBy(F.col("extracted_at").desc())
+    raw_parsed_data is carried forward too -- a reused extraction is
+    the same ai_parse_document output as before, not a fresh one, so
+    there's nothing to null out. silver_documents has no error_message
+    column (that lives in silver_parse_failures instead) -- a reused
+    successful extraction never has one anyway, so it's added back as a
+    literal NULL to match EXTRACTION_RESULT_COLUMNS' shape for the union
+    below."""
+    window = Window.partitionBy("content_hash").orderBy(F.col("parsed_at").desc())
     return (
         spark.table(silver_table)
-        .filter(F.col("extraction_status") == "success")
+        .filter(F.col("parse_status") == "success")
         .withColumn("_rn", F.row_number().over(window))
         .filter(F.col("_rn") == 1)
-        .select("content_hash", "extraction_method_used", "extraction_status", "full_text", "sections")
+        .select("content_hash", "parsing_method_used", "parse_status", "full_text", "sections", "raw_parsed_data")
         .withColumn("error_message", F.lit(None).cast("string"))
     )
 
 
-def _process_batch(batch_df, bronze_table, silver_table, failures_table, resolve_method_udf, udf_extract_udf, volume_root, meta):
+def _process_batch(
+    batch_df, bronze_table, silver_table, failures_table,
+    resolve_method_udf, udf_extract_udf, volume_root, meta, max_file_size_bytes,
+):
     if batch_df.isEmpty():
         return
 
@@ -208,8 +239,13 @@ def _process_batch(batch_df, bronze_table, silver_table, failures_table, resolve
      .withColumn("meta_region", F.lit(meta["region"])) \
      .withColumn("meta_product", F.lit(meta["product"]))
 
-    extractable = with_scope.filter((~F.col("is_deleted")) & F.col("in_scope"))
+    in_scope_live = with_scope.filter((~F.col("is_deleted")) & F.col("in_scope"))
     not_extractable = with_scope.filter(F.col("is_deleted") | (~F.col("in_scope")))
+
+    # Zero wasted compute on oversized files: split out before anything
+    # touches an extraction engine, not filtered after the fact.
+    oversized = in_scope_live.filter(F.col("file_size") > F.lit(max_file_size_bytes))
+    extractable = in_scope_live.filter(F.col("file_size") <= F.lit(max_file_size_bytes))
 
     # Dedup within this batch only -- two new paths with identical
     # content arriving together shouldn't each trigger their own
@@ -243,16 +279,21 @@ def _process_batch(batch_df, bronze_table, silver_table, failures_table, resolve
     ai_parse_results = apply_ai_parse_document(ai_parse_rows).select(
         "content_hash", *EXTRACTION_RESULT_COLUMNS
     )
-    udf_results = udf_rows.withColumn(
-        "extraction", udf_extract_udf(F.col("_method"), F.col("file_type"), F.col("content"))
-    ).select("content_hash", *[F.col(f"extraction.{c}").alias(c) for c in EXTRACTION_RESULT_COLUMNS])
+    udf_results = (
+        udf_rows.withColumn(
+            "extraction", udf_extract_udf(F.col("_method"), F.col("file_type"), F.col("content"))
+        )
+        .select("content_hash", *[F.col(f"extraction.{c}").alias(c) for c in EXTRACTION_UDF_COLUMNS])
+        .withColumn("raw_parsed_data", F.expr("CAST(NULL AS VARIANT)"))
+    )
     unmatched_results = unmatched_rows.select(
         "content_hash",
-        F.col("_method").alias("extraction_method_used"),
-        F.lit("no_extraction_rule_matched").alias("extraction_status"),
+        F.col("_method").alias("parsing_method_used"),
+        F.lit("no_extraction_rule_matched").alias("parse_status"),
         F.lit("").alias("full_text"),
         F.lit(None).cast(EXTRACTION_SECTION_SCHEMA).alias("sections"),
         F.lit(None).cast("string").alias("error_message"),
+        F.expr("CAST(NULL AS VARIANT)").alias("raw_parsed_data"),
     )
 
     extraction_results = (
@@ -262,33 +303,47 @@ def _process_batch(batch_df, bronze_table, silver_table, failures_table, resolve
     )
     extracted_rows = (
         extractable.join(extraction_results, "content_hash", "inner")
-        .withColumn("extracted_at", F.current_timestamp())
+        .withColumn("parsed_at", F.current_timestamp())
     )
 
     skipped_rows = not_extractable
     for c, t in [
-        ("extraction_method_used", "string"), ("extraction_status", "string"),
-        ("full_text", "string"), ("sections", EXTRACTION_SECTION_SCHEMA), ("error_message", "string"),
+        ("parsing_method_used", "string"), ("parse_status", "string"),
+        ("full_text", "string"), ("sections", EXTRACTION_SECTION_SCHEMA),
+        ("error_message", "string"), ("raw_parsed_data", "variant"),
     ]:
         skipped_rows = skipped_rows.withColumn(c, F.lit(None).cast(t))
-    skipped_rows = skipped_rows.withColumn("extracted_at", F.current_timestamp())
+    skipped_rows = skipped_rows.withColumn("parsed_at", F.current_timestamp())
+
+    oversized_rows = oversized
+    for c, t in [
+        ("parsing_method_used", "string"),
+        ("full_text", "string"), ("sections", EXTRACTION_SECTION_SCHEMA),
+        ("error_message", "string"), ("raw_parsed_data", "variant"),
+    ]:
+        oversized_rows = oversized_rows.withColumn(c, F.lit(None).cast(t))
+    oversized_rows = (
+        oversized_rows
+        .withColumn("parse_status", F.lit("SKIPPED_MAX_SIZE"))
+        .withColumn("parsed_at", F.current_timestamp())
+    )
 
     # Failures: only rows that actually went through an extraction
-    # attempt (not deletions or out-of-scope skips) and didn't succeed.
-    # Append-only -- a history of attempts over time, not a current-
-    # state projection. Shares the same extracted_at/attempted_at value
-    # as the corresponding silver_documents row -- one timestamp
+    # attempt (not deletions, out-of-scope skips, or oversized skips)
+    # and didn't succeed. Append-only -- a history of attempts over
+    # time, not a current-state projection. Shares the same parsed_at
+    # value as the corresponding silver_documents row -- one timestamp
     # computed above, not two separate current_timestamp() calls that
     # could drift apart by a few milliseconds.
-    failures = (
-        extracted_rows.filter(F.col("extraction_status") != "success")
-        .withColumnRenamed("extracted_at", "extraction_attempted_at")
-        .select(FAILURE_COLUMNS)
-    )
+    failures = extracted_rows.filter(F.col("parse_status") != "success").select(FAILURE_COLUMNS)
     if not failures.isEmpty():
         failures.write.format("delta").mode("append").saveAsTable(failures_table)
 
-    final_df = extracted_rows.unionByName(skipped_rows).select(SILVER_COLUMNS)
+    final_df = (
+        extracted_rows.unionByName(skipped_rows)
+        .unionByName(oversized_rows)
+        .select(SILVER_COLUMNS)
+    )
     apply_scd1(silver_table, final_df, key_col="doc_id", sequence_col="file_modification_time")
 
 
@@ -308,6 +363,8 @@ def main():
     extraction_config = load_extraction_config(args.extraction_config_path)
     resolve_method_udf = _make_resolve_method_udf(extraction_config)
     udf_extract_udf = _make_udf_extract_udf()
+    batch_size = extraction_config.get("batch_size", 200)
+    max_file_size_bytes = extraction_config.get("max_file_size_mb", 100) * 1024 * 1024
 
     with open(args.source_metadata_path) as f:
         source_metadata = yaml.safe_load(f) or {}
@@ -323,20 +380,50 @@ def main():
     # handled by defaulting to the epoch rather than skipping the filter,
     # so this stays one code path, not a special-cased first run.
     last_watermark = (
-        spark.table(args.silver_table).agg(F.max("extracted_at")).collect()[0][0]
+        spark.table(args.silver_table).agg(F.max("parsed_at")).collect()[0][0]
         or datetime.datetime(1970, 1, 1)
     )
 
-    new_bronze_rows = (
+    new_ids = (
         spark.table(args.bronze_table)
         .filter(F.col("valid_to").isNull())
         .filter(F.col("ingestion_timestamp") > F.lit(last_watermark))
+        .select("doc_id")
     )
 
-    _process_batch(
-        new_bronze_rows, args.bronze_table, args.silver_table, args.failures_table,
-        resolve_method_udf, udf_extract_udf, args.source_volume_path, meta,
+    # Reconsideration: a file already marked SKIPPED_MAX_SIZE is outside
+    # the watermark forever unless re-checked here -- this is what makes
+    # raising max_file_size_mb in config actually un-skip files on the
+    # next run, rather than requiring a full silver rebuild.
+    previously_skipped_for_size = (
+        spark.table(args.silver_table)
+        .filter(F.col("parse_status") == "SKIPPED_MAX_SIZE")
+        .select("doc_id")
     )
+    reconsidered_ids = (
+        spark.table(args.bronze_table)
+        .filter(F.col("valid_to").isNull())
+        .filter(F.col("file_size") <= F.lit(max_file_size_bytes))
+        .join(previously_skipped_for_size, "doc_id", "left_semi")
+        .select("doc_id")
+    )
+
+    candidate_ids = [
+        row.doc_id for row in new_ids.unionByName(reconsidered_ids).distinct().collect()
+    ]
+
+    for i in range(0, len(candidate_ids), batch_size):
+        chunk_ids = candidate_ids[i:i + batch_size]
+        chunk_df = (
+            spark.table(args.bronze_table)
+            .filter(F.col("valid_to").isNull())
+            .filter(F.col("doc_id").isin(chunk_ids))
+        )
+        _process_batch(
+            chunk_df, args.bronze_table, args.silver_table, args.failures_table,
+            resolve_method_udf, udf_extract_udf, args.source_volume_path, meta,
+            max_file_size_bytes,
+        )
 
 
 if __name__ == "__main__":
