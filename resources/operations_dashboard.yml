@@ -1,0 +1,6 @@
+resources:
+  dashboards:
+    rag_operations:
+      display_name: "${var.team_name} RAG Pipeline Operations"
+      file_path: ../src/operations/rag_operations_dashboard.lvdash.json
+      warehouse_id: "${var.sql_warehouse_id}"

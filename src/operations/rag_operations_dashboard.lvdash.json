@@ -1,0 +1,1352 @@
+{
+  "datasets": [
+    {
+      "name": "bronze_overview",
+      "displayName": "Bronze Overview",
+      "queryLines": [
+        "SELECT\n",
+        "  COUNT(*) AS total_active_files,\n",
+        "  COUNT(DISTINCT file_type) AS unique_file_types,\n",
+        "  SUM(file_size) AS total_size_bytes,\n",
+        "  SUM(CASE WHEN in_scope THEN 1 ELSE 0 END) AS in_scope_files,\n",
+        "  SUM(CASE WHEN NOT in_scope THEN 1 ELSE 0 END) AS out_of_scope_files\n",
+        "FROM customer360_catlg.stravito.bronze_documents\n",
+        "WHERE valid_to IS NULL AND NOT is_deleted\n"
+      ]
+    },
+    {
+      "name": "bronze_by_type",
+      "displayName": "Bronze Files by Type",
+      "queryLines": [
+        "SELECT\n",
+        "  file_type,\n",
+        "  in_scope,\n",
+        "  COUNT(*) AS file_count,\n",
+        "  SUM(file_size) AS total_size_bytes,\n",
+        "  AVG(file_size) AS avg_size_bytes\n",
+        "FROM customer360_catlg.stravito.bronze_documents\n",
+        "WHERE valid_to IS NULL AND NOT is_deleted\n",
+        "GROUP BY file_type, in_scope\n",
+        "ORDER BY file_count DESC\n"
+      ]
+    },
+    {
+      "name": "bronze_changes",
+      "displayName": "Bronze Deletes & Overwrites",
+      "queryLines": [
+        "SELECT\n",
+        "  (SELECT COUNT(*) FROM customer360_catlg.stravito.bronze_deletion_audit) AS total_deletes,\n",
+        "  (SELECT COUNT(*) FROM customer360_catlg.stravito.bronze_documents WHERE valid_to IS NOT NULL) AS total_overwrites,\n",
+        "  (SELECT COUNT(*) FROM customer360_catlg.stravito.bronze_deletion_audit\n",
+        "     WHERE detected_deleted_at >= CURRENT_TIMESTAMP - INTERVAL 7 DAYS) AS deletes_7d,\n",
+        "  (SELECT COUNT(*) FROM customer360_catlg.stravito.bronze_documents\n",
+        "     WHERE valid_to >= CURRENT_TIMESTAMP - INTERVAL 7 DAYS) AS overwrites_7d\n"
+      ]
+    },
+    {
+      "name": "bronze_ingestion_timeline",
+      "displayName": "Bronze Ingestion Timeline",
+      "queryLines": [
+        "SELECT\n",
+        "  DATE_TRUNC('day', ingestion_timestamp) AS ingestion_day,\n",
+        "  COUNT(*) AS files_ingested\n",
+        "FROM customer360_catlg.stravito.bronze_documents\n",
+        "WHERE ingestion_timestamp >= CURRENT_TIMESTAMP - INTERVAL 7 DAYS\n",
+        "GROUP BY DATE_TRUNC('day', ingestion_timestamp)\n",
+        "ORDER BY ingestion_day\n"
+      ]
+    },
+    {
+      "name": "parsing_health_7d",
+      "displayName": "Parsing Health (7d)",
+      "queryLines": [
+        "SELECT\n",
+        "  SUM(CASE WHEN parse_status = 'SKIPPED_MAX_SIZE' THEN 0 ELSE 1 END) AS parsing_failures_7d,\n",
+        "  SUM(CASE WHEN parse_status = 'SKIPPED_MAX_SIZE' THEN 1 ELSE 0 END) AS oversized_files_7d\n",
+        "FROM customer360_catlg.stravito.silver_parse_failures\n",
+        "WHERE parsed_at >= CURRENT_TIMESTAMP - INTERVAL 7 DAYS\n"
+      ]
+    },
+    {
+      "name": "failure_breakdown_7d",
+      "displayName": "Failure Breakdown (7d)",
+      "queryLines": [
+        "SELECT\n",
+        "  parse_status,\n",
+        "  COUNT(*) AS n\n",
+        "FROM customer360_catlg.stravito.silver_parse_failures\n",
+        "WHERE parsed_at >= CURRENT_TIMESTAMP - INTERVAL 7 DAYS\n",
+        "  AND parse_status != 'SKIPPED_MAX_SIZE'\n",
+        "GROUP BY parse_status\n",
+        "ORDER BY n DESC\n"
+      ]
+    },
+    {
+      "name": "recent_failures_7d",
+      "displayName": "Recent Failures (7d)",
+      "queryLines": [
+        "SELECT\n",
+        "  parsed_at,\n",
+        "  file_name,\n",
+        "  parsing_method_used,\n",
+        "  parse_status,\n",
+        "  error_message\n",
+        "FROM customer360_catlg.stravito.silver_parse_failures\n",
+        "WHERE parsed_at >= CURRENT_TIMESTAMP - INTERVAL 7 DAYS\n",
+        "  AND parse_status != 'SKIPPED_MAX_SIZE'\n",
+        "ORDER BY parsed_at DESC\n",
+        "LIMIT 100\n"
+      ]
+    },
+    {
+      "name": "gold_coverage",
+      "displayName": "Gold Coverage",
+      "queryLines": [
+        "WITH silver_success AS (\n",
+        "  SELECT doc_id FROM customer360_catlg.stravito.silver_documents\n",
+        "  WHERE parse_status = 'success' AND NOT is_deleted\n",
+        ")\n",
+        "SELECT\n",
+        "  (SELECT COUNT(*) FROM silver_success) AS silver_success_docs,\n",
+        "  (SELECT COUNT(DISTINCT doc_id) FROM customer360_catlg.stravito.gold_document_chunks) AS chunked_docs,\n",
+        "  (SELECT COUNT(DISTINCT doc_id) FROM customer360_catlg.stravito.gold_embeddings) AS embedded_docs,\n",
+        "  (SELECT COUNT(*) FROM customer360_catlg.stravito.gold_document_chunks) AS total_chunks,\n",
+        "  (SELECT COUNT(DISTINCT chunk_id) FROM customer360_catlg.stravito.gold_document_chunks) AS distinct_chunk_ids,\n",
+        "  (SELECT COUNT(*) FROM customer360_catlg.stravito.gold_embeddings) AS total_embeddings,\n",
+        "  (SELECT COUNT(DISTINCT chunk_id) FROM customer360_catlg.stravito.gold_embeddings) AS distinct_embedding_chunk_ids\n"
+      ]
+    },
+    {
+      "name": "gold_pipeline_backlog",
+      "displayName": "Gold Pipeline Backlog",
+      "queryLines": [
+        "WITH silver_success AS (\n",
+        "  SELECT doc_id, parsed_at FROM customer360_catlg.stravito.silver_documents\n",
+        "  WHERE parse_status = 'success' AND NOT is_deleted\n",
+        ")\n",
+        "SELECT 'gold_document_chunks' AS stage, COUNT(*) AS backlog_docs\n",
+        "FROM silver_success s\n",
+        "LEFT JOIN (\n",
+        "  SELECT doc_id, source_timestamp AS last_checked\n",
+        "  FROM customer360_catlg.stravito.pipeline_watermarks\n",
+        "  WHERE stage = 'gold_document_chunks'\n",
+        ") w ON s.doc_id = w.doc_id\n",
+        "WHERE w.last_checked IS NULL OR s.parsed_at > w.last_checked\n",
+        "UNION ALL\n",
+        "SELECT 'gold_embeddings' AS stage, COUNT(*) AS backlog_docs\n",
+        "FROM silver_success s\n",
+        "LEFT JOIN (\n",
+        "  SELECT doc_id, source_timestamp AS last_checked\n",
+        "  FROM customer360_catlg.stravito.pipeline_watermarks\n",
+        "  WHERE stage = 'gold_embeddings'\n",
+        ") w ON s.doc_id = w.doc_id\n",
+        "WHERE w.last_checked IS NULL OR s.parsed_at > w.last_checked\n"
+      ]
+    },
+    {
+      "name": "ai_cost_by_endpoint",
+      "displayName": "AI Cost by Endpoint (this project only)",
+      "queryLines": [
+        "SELECT\n",
+        "  usage_metadata.endpoint_name AS endpoint_name,\n",
+        "  COUNT(*) AS n_calls,\n",
+        "  SUM(usage_quantity) AS total_dbu,\n",
+        "  SUM(usage_quantity) * 0.07 AS approx_usd,\n",
+        "  MIN(usage_start_time) AS first_seen,\n",
+        "  MAX(usage_end_time) AS last_seen\n",
+        "FROM system.billing.usage\n",
+        "WHERE usage_metadata.endpoint_name IN (\n",
+        "  'databricks-ai-parse-document', 'databricks-ai-extract', 'databricks-gte-large-en'\n",
+        ")\n",
+        "GROUP BY usage_metadata.endpoint_name\n",
+        "ORDER BY total_dbu DESC\n"
+      ]
+    },
+    {
+      "name": "ai_cost_timeline_30d",
+      "displayName": "AI Cost Trend (30d)",
+      "queryLines": [
+        "SELECT\n",
+        "  DATE_TRUNC('day', usage_start_time) AS usage_day,\n",
+        "  SUM(usage_quantity) * 0.07 AS approx_usd\n",
+        "FROM system.billing.usage\n",
+        "WHERE usage_metadata.endpoint_name IN (\n",
+        "  'databricks-ai-parse-document', 'databricks-ai-extract', 'databricks-gte-large-en'\n",
+        ")\n",
+        "AND usage_start_time >= CURRENT_TIMESTAMP - INTERVAL 30 DAYS\n",
+        "GROUP BY DATE_TRUNC('day', usage_start_time)\n",
+        "ORDER BY usage_day\n"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "volume_ingestion",
+      "displayName": "Volume & Ingestion",
+      "layout": [
+        {
+          "widget": {
+            "name": "total_active_files",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "bronze_overview",
+                  "fields": [
+                    {
+                      "name": "total_active_files",
+                      "expression": "`total_active_files`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "Total Active Files",
+                "showTitle": true
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "total_active_files"
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 2,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "total_size",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "bronze_overview",
+                  "fields": [
+                    {
+                      "name": "total_size_bytes",
+                      "expression": "`total_size_bytes`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "Total Size (bytes)",
+                "showTitle": true
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "total_size_bytes"
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 0,
+            "width": 2,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "in_scope",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "bronze_overview",
+                  "fields": [
+                    {
+                      "name": "in_scope_files",
+                      "expression": "`in_scope_files`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "In-Scope Files",
+                "showTitle": true
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "in_scope_files"
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 0,
+            "width": 2,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "out_of_scope",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "bronze_overview",
+                  "fields": [
+                    {
+                      "name": "out_of_scope_files",
+                      "expression": "`out_of_scope_files`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "Out-of-Scope Files",
+                "showTitle": true
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "out_of_scope_files"
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 0,
+            "width": 2,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "total_deletes",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "bronze_changes",
+                  "fields": [
+                    {
+                      "name": "total_deletes",
+                      "expression": "`total_deletes`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "Total Deletes Detected",
+                "showTitle": true
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "total_deletes"
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 0,
+            "width": 2,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "total_overwrites",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "bronze_changes",
+                  "fields": [
+                    {
+                      "name": "total_overwrites",
+                      "expression": "`total_overwrites`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "Total Overwrites",
+                "showTitle": true
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "total_overwrites"
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 10,
+            "y": 0,
+            "width": 2,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "files_by_type",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "bronze_by_type",
+                  "fields": [
+                    {
+                      "name": "file_type",
+                      "expression": "`file_type`"
+                    },
+                    {
+                      "name": "file_count",
+                      "expression": "`file_count`"
+                    },
+                    {
+                      "name": "in_scope",
+                      "expression": "`in_scope`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "frame": {
+                "title": "Active Files by Type",
+                "showTitle": true
+              },
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "file_type",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                },
+                "y": {
+                  "fieldName": "file_count",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "color": {
+                  "fieldName": "in_scope",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 4,
+            "width": 6,
+            "height": 8
+          }
+        },
+        {
+          "widget": {
+            "name": "size_by_type",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "bronze_by_type",
+                  "fields": [
+                    {
+                      "name": "file_type",
+                      "expression": "`file_type`"
+                    },
+                    {
+                      "name": "total_size_bytes",
+                      "expression": "`total_size_bytes`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "frame": {
+                "title": "Storage by File Type (bytes)",
+                "showTitle": true
+              },
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "file_type",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                },
+                "y": {
+                  "fieldName": "total_size_bytes",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 4,
+            "width": 6,
+            "height": 8
+          }
+        },
+        {
+          "widget": {
+            "name": "ingestion_trend",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "bronze_ingestion_timeline",
+                  "fields": [
+                    {
+                      "name": "ingestion_day",
+                      "expression": "`ingestion_day`"
+                    },
+                    {
+                      "name": "files_ingested",
+                      "expression": "`files_ingested`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "frame": {
+                "title": "Ingestion Trend (7d)",
+                "showTitle": true
+              },
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "ingestion_day",
+                  "scale": {
+                    "type": "temporal"
+                  }
+                },
+                "y": {
+                  "fieldName": "files_ingested",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 12,
+            "width": 12,
+            "height": 8
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": 1
+    },
+    {
+      "name": "parsing_health",
+      "displayName": "Parsing Health",
+      "layout": [
+        {
+          "widget": {
+            "name": "parsing_failures_7d",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "parsing_health_7d",
+                  "fields": [
+                    {
+                      "name": "parsing_failures_7d",
+                      "expression": "`parsing_failures_7d`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "Parsing Failures (7d)",
+                "showTitle": true
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "parsing_failures_7d"
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 3,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "oversized_7d",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "parsing_health_7d",
+                  "fields": [
+                    {
+                      "name": "oversized_files_7d",
+                      "expression": "`oversized_files_7d`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "Oversized Files Encountered (7d)",
+                "showTitle": true
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "oversized_files_7d"
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 0,
+            "width": 3,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "failure_reasons",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "failure_breakdown_7d",
+                  "fields": [
+                    {
+                      "name": "parse_status",
+                      "expression": "`parse_status`"
+                    },
+                    {
+                      "name": "n",
+                      "expression": "`n`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "frame": {
+                "title": "Failure Reasons (7d)",
+                "showTitle": true
+              },
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "parse_status",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                },
+                "y": {
+                  "fieldName": "n",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 0,
+            "width": 6,
+            "height": 8
+          }
+        },
+        {
+          "widget": {
+            "name": "recent_failures",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "recent_failures_7d",
+                  "fields": [
+                    {
+                      "name": "parsed_at",
+                      "expression": "`parsed_at`"
+                    },
+                    {
+                      "name": "file_name",
+                      "expression": "`file_name`"
+                    },
+                    {
+                      "name": "parsing_method_used",
+                      "expression": "`parsing_method_used`"
+                    },
+                    {
+                      "name": "parse_status",
+                      "expression": "`parse_status`"
+                    },
+                    {
+                      "name": "error_message",
+                      "expression": "`error_message`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "Recent Parsing Failures (7d, excl. oversized)",
+                "showTitle": true
+              },
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "parsed_at",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "file_name",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "parsing_method_used",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "parse_status",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "error_message",
+                    "useForSearch": false
+                  }
+                ]
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 8,
+            "width": 12,
+            "height": 10
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": 1
+    },
+    {
+      "name": "gold_pipeline",
+      "displayName": "Gold & Embedding Pipeline",
+      "layout": [
+        {
+          "widget": {
+            "name": "silver_success_docs",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gold_coverage",
+                  "fields": [
+                    {
+                      "name": "silver_success_docs",
+                      "expression": "`silver_success_docs`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "Silver Success Docs",
+                "showTitle": true
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "silver_success_docs"
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 2,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "chunked_docs",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gold_coverage",
+                  "fields": [
+                    {
+                      "name": "chunked_docs",
+                      "expression": "`chunked_docs`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "Docs Chunked",
+                "showTitle": true
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "chunked_docs"
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 0,
+            "width": 2,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "embedded_docs",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gold_coverage",
+                  "fields": [
+                    {
+                      "name": "embedded_docs",
+                      "expression": "`embedded_docs`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "Docs Embedded",
+                "showTitle": true
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "embedded_docs"
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 0,
+            "width": 2,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "total_chunks",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gold_coverage",
+                  "fields": [
+                    {
+                      "name": "total_chunks",
+                      "expression": "`total_chunks`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "Total Chunks",
+                "showTitle": true
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "total_chunks"
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 0,
+            "width": 2,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "distinct_chunk_ids",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gold_coverage",
+                  "fields": [
+                    {
+                      "name": "distinct_chunk_ids",
+                      "expression": "`distinct_chunk_ids`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "Distinct chunk_id (should match Total Chunks)",
+                "showTitle": true
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "distinct_chunk_ids"
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 0,
+            "width": 2,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "total_embeddings",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gold_coverage",
+                  "fields": [
+                    {
+                      "name": "total_embeddings",
+                      "expression": "`total_embeddings`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "Total Embeddings",
+                "showTitle": true
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "total_embeddings"
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 10,
+            "y": 0,
+            "width": 2,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "backlog_table",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gold_pipeline_backlog",
+                  "fields": [
+                    {
+                      "name": "stage",
+                      "expression": "`stage`"
+                    },
+                    {
+                      "name": "backlog_docs",
+                      "expression": "`backlog_docs`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "Backlog by Stage (docs due next run)",
+                "showTitle": true
+              },
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "stage",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "backlog_docs",
+                    "useForSearch": false
+                  }
+                ]
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 4,
+            "width": 12,
+            "height": 8
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": 1
+    },
+    {
+      "name": "ai_cost",
+      "displayName": "AI Cost",
+      "layout": [
+        {
+          "widget": {
+            "name": "total_ai_calls",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ai_cost_by_endpoint",
+                  "fields": [
+                    {
+                      "name": "n_calls",
+                      "expression": "`n_calls`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "AI Calls (lifetime, this project)",
+                "showTitle": true
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "n_calls"
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 3,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "cost_by_endpoint",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ai_cost_by_endpoint",
+                  "fields": [
+                    {
+                      "name": "endpoint_name",
+                      "expression": "`endpoint_name`"
+                    },
+                    {
+                      "name": "n_calls",
+                      "expression": "`n_calls`"
+                    },
+                    {
+                      "name": "total_dbu",
+                      "expression": "`total_dbu`"
+                    },
+                    {
+                      "name": "approx_usd",
+                      "expression": "`approx_usd`"
+                    },
+                    {
+                      "name": "first_seen",
+                      "expression": "`first_seen`"
+                    },
+                    {
+                      "name": "last_seen",
+                      "expression": "`last_seen`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "AI Cost by Endpoint (this project only -- unrelated shared-account endpoints excluded)",
+                "showTitle": true
+              },
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "endpoint_name",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "n_calls",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "total_dbu",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "approx_usd",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "first_seen",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "last_seen",
+                    "useForSearch": false
+                  }
+                ]
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 4,
+            "width": 12,
+            "height": 8
+          }
+        },
+        {
+          "widget": {
+            "name": "cost_trend",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ai_cost_timeline_30d",
+                  "fields": [
+                    {
+                      "name": "usage_day",
+                      "expression": "`usage_day`"
+                    },
+                    {
+                      "name": "approx_usd",
+                      "expression": "`approx_usd`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "frame": {
+                "title": "AI Cost Trend, approx USD (30d)",
+                "showTitle": true
+              },
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "usage_day",
+                  "scale": {
+                    "type": "temporal"
+                  }
+                },
+                "y": {
+                  "fieldName": "approx_usd",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 12,
+            "width": 12,
+            "height": 8
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": 1
+    }
+  ],
+  "uiSettings": {
+    "theme": {
+      "widgetHeaderAlignment": "ALIGNMENT_UNSPECIFIED"
+    },
+    "applyModeEnabled": false
+  }
+}

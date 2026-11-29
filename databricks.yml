@@ -4,10 +4,10 @@ bundle:
 # Plain Delta tables + Databricks Jobs now, not Lakeflow Declarative
 # Pipelines -- see project history for why (repeated structural fights
 # with Lakeflow's self-reference and streaming-source restrictions over
-# a design that isn't actually exotic). Gold/retrieval resources get
-# added back to this include list once those layers are being built.
+# a design that isn't actually exotic).
 include:
   - resources/rag_pipeline_job.yml
+  - resources/operations_dashboard.yml
 
 variables:
   team_name:
