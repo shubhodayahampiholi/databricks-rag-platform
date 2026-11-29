@@ -1,0 +1,19 @@
+# Not a bundle variable baked in at deploy time -- a model change here
+# only needs a rerun, not a redeploy. Confirmed live against the real
+# workspace: databricks-gte-large-en is a READY Foundation Model API
+# serving endpoint (llm/v1/embeddings task), pay-per-token, returning
+# ARRAY<DOUBLE> directly from ai_query -- cast to ARRAY<FLOAT> on write
+# (the conventional precision for a vector search embedding column).
+#
+# Changing this is a MIGRATION, not a config edit -- two different
+# embedding models produce vectors in incomparable spaces. See
+# docs/DESIGN.md's "Embedding model selection" section: blue-green
+# (a second gold_embeddings-equivalent + a second index), never
+# dual-write into this same table under a different model.
+embedding_model: "databricks-gte-large-en"
+
+# Same reasoning as every other stage's batch_size: keeps driver/executor
+# memory flat regardless of how many doc_ids the watermark picks up at
+# once, and bounds how many chunks' worth of ai_query calls fire per
+# internal batch.
+batch_size: 200

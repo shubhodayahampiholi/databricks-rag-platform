@@ -176,6 +176,45 @@ TBLPROPERTIES (delta.enableChangeDataFeed = true);
 
 -- COMMAND ----------
 
+-- One row per (chunk_id, embedding_model) -- kept as its OWN table,
+-- not columns bolted onto gold_document_chunks, specifically so a
+-- future embedding-model migration re-embeds existing chunk_text
+-- without re-storing or reprocessing it (blue-green, not dual-write --
+-- see docs/DESIGN.md). Metadata needed for citation/filtering
+-- (source_path, directory_scope, meta_*) is denormalized onto this
+-- table rather than requiring a join, because Databricks Vector
+-- Search's Delta Sync Index reads from exactly ONE source Delta table
+-- -- whatever columns need to be filterable or returnable at query
+-- time have to live here. embedding_vector is PRECOMPUTED (via
+-- ai_query against embedding_model, in embedding_pipeline.py), not
+-- computed by Vector Search itself, so the index is configured to read
+-- this column directly rather than re-embedding chunk_text on its own.
+-- delta.enableChangeDataFeed = true for the same reason
+-- gold_document_chunks has it: this is the table the Delta Sync Index
+-- actually reads from.
+CREATE TABLE IF NOT EXISTS gold_embeddings (
+  chunk_id          STRING,
+  doc_id            STRING,
+  source_path       STRING,
+  file_name         STRING,
+  file_type         STRING,
+  directory_scope   STRING,
+  meta_department   STRING,
+  meta_region       STRING,
+  meta_product      STRING,
+  content_hash      STRING,
+  location_label    STRING,
+  title             STRING,
+  section_header    STRING,
+  chunk_text        STRING,
+  embedding_model   STRING,
+  embedding_vector  ARRAY<FLOAT>,
+  embedded_at       TIMESTAMP
+) USING DELTA
+TBLPROPERTIES (delta.enableChangeDataFeed = true);
+
+-- COMMAND ----------
+
 -- Tracks, per incremental pipeline stage, the exact source-side
 -- timestamp value each doc_id was last considered against -- NOT a
 -- global MAX watermark. Fixes a real bug (caught on review): comparing
@@ -190,11 +229,11 @@ TBLPROPERTIES (delta.enableChangeDataFeed = true);
 --
 -- Only needed by stages whose output is SPARSE (a doc_id can
 -- legitimately produce zero rows: silver_document_extracts,
--- gold_document_chunks) -- parsing_pipeline.py doesn't use this table
--- at all, since silver_documents already gets a row for every
--- candidate regardless of outcome (success, failure, skip, delete) and
--- already carries its own ingestion_timestamp to compare against
--- directly.
+-- gold_document_chunks, gold_embeddings) -- parsing_pipeline.py doesn't
+-- use this table at all, since silver_documents already gets a row for
+-- every candidate regardless of outcome (success, failure, skip,
+-- delete) and already carries its own ingestion_timestamp to compare
+-- against directly.
 CREATE TABLE IF NOT EXISTS pipeline_watermarks (
   stage             STRING,
   doc_id            STRING,

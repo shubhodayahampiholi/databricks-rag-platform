@@ -111,6 +111,26 @@ resources:
               - "--chunking-config-path"
               - "${workspace.file_path}/src/gold/config/chunking.yml"
 
+        - task_key: gold_embedding
+          depends_on:
+            - task_key: gold_chunking
+          environment_key: embedding_env
+          spark_python_task:
+            python_file: "../src/gold/embedding_pipeline.py"
+            parameters:
+              - "--src-root"
+              - "${workspace.file_path}/src"
+              - "--silver-table"
+              - "${var.team_catalog}.${var.team_schema}.silver_documents"
+              - "--gold-table"
+              - "${var.team_catalog}.${var.team_schema}.gold_document_chunks"
+              - "--embeddings-table"
+              - "${var.team_catalog}.${var.team_schema}.gold_embeddings"
+              - "--watermark-table"
+              - "${var.team_catalog}.${var.team_schema}.pipeline_watermarks"
+              - "--embedding-config-path"
+              - "${workspace.file_path}/src/gold/config/embedding.yml"
+
       environments:
         - environment_key: bronze_env
           spec:
@@ -136,6 +156,14 @@ resources:
         # pandas/Spark text assembly, no raw file content, no parsing
         # engine, no AI call of any kind.
         - environment_key: gold_env
+          spec:
+            client: "2"
+            dependencies:
+              - pyyaml
+        # Reads only silver_documents + gold_document_chunks and calls
+        # ai_query (a built-in SQL function, like ai_parse_document) --
+        # no extra Python library needed for the embedding call itself.
+        - environment_key: embedding_env
           spec:
             client: "2"
             dependencies:
