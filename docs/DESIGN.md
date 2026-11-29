@@ -1003,7 +1003,7 @@ are in a batch rather than serialize through the driver.
 ### Gold table schema (`gold_document_chunks`)
 
 ```
-chunk_id         string    -- doc_id + slug(location_label) + part_index
+chunk_id         string    -- doc_id + group_index + slug(location_label) + part_index
 doc_id           string
 source_path      string    -- carried forward, avoids a join for citation
 file_name        string
@@ -1031,16 +1031,99 @@ resolution can happen downstream, at query time, never baked in here.
 
 **`delta.enableChangeDataFeed = true` set at creation**, not added later
 — Databricks Vector Search's Delta Sync Index requires CDF on its source
-table, and this is the table that index will eventually read from.
-Setting it now (and via `ALTER TABLE` on the already-existing live table,
-confirmed live) costs nothing and avoids a migration once embedding
-actually gets built.
+table. Setting it now (and via `ALTER TABLE` on the already-existing live
+table, confirmed live) costs nothing and avoided a migration once
+embedding actually got built, below.
 
-### Embedding — original plan, not built, not reconciled
+**`chunk_id` collision — a real bug, caught only by actually building and
+syncing the Vector Search index, not by reviewing the code.** The
+original `chunk_id` (`doc_id + slug(location_label) + part_index`)
+assumed `location_label` was unique per chunk-candidate group within a
+document. It isn't: multiple distinct section-groups commonly share one
+label — confirmed live on a real resume, where 14 *different* sections
+(Contact, Summary, multiple roles, Education, Skills) all landed on
+`"Page 0"` and all got `part_index = 0` (each is its own single-part
+chunk), producing 14 rows under the identical `chunk_id`. Silent at the
+Delta table level (plain `INSERT`, no uniqueness constraint) — only
+surfaced because Vector Search's Delta Sync Index treats `chunk_id` as a
+true primary key and deduplicates on it: a 246-row table indexed only
+179 rows, discovered by comparing `indexed_row_count` against the
+source table's own count, not from an error message. Fixed by adding
+the group's own position in its document's group list
+(`group_index`) as an explicit disambiguating component — `location_label`
+stays for readability, `group_index` is what actually guarantees
+uniqueness regardless of label collisions. `gold_document_chunks` and
+`gold_embeddings` were both fully rebuilt (dropped and reprocessed from
+`silver_document_extracts`/`silver_documents` — both fully derived,
+nothing lost) after the fix; both now show `count(*) = count(distinct
+chunk_id)`, confirmed live.
 
-Everything below is unchanged from the original design and has **not**
-been verified against `gold_document_chunks`' actual shape. Treat it as
-the aspirational next step, not current reality.
+### Embedding — built and verified against the real workspace
+
+`src/gold/embedding_pipeline.py` (a Databricks Job task, `depends_on:
+gold_chunking`) + `src/gold/config/embedding.yml`. Reads only
+`gold_document_chunks` + `silver_documents` — never bronze, never a
+parsing engine.
+
+`gold_embeddings` is kept as its **own table**, not columns added to
+`gold_document_chunks` — specifically so a future embedding-model
+migration re-embeds existing `chunk_text` without re-storing or
+reprocessing it (blue-green, not dual-write, below). Metadata needed
+for citation/filtering (`source_path`, `directory_scope`, `meta_*`) is
+denormalized onto it rather than requiring a join, because Databricks
+Vector Search's Delta Sync Index reads from exactly **one** source Delta
+table — whatever needs to be filterable or returnable at query time has
+to live there. `delta.enableChangeDataFeed = true` set at creation, for
+the same reason.
+
+Candidate selection follows the identical `pipeline_watermarks` pattern
+as the extraction and chunking stages (`stage = "gold_embeddings"`,
+compared per `doc_id` against `silver_documents.parsed_at`, never a
+global `MAX`) — this stage is exactly as sparse as those two (a `doc_id`
+with no success, or deleted, produces zero chunks and therefore zero
+embeddings).
+
+**`ai_query` is a SQL function** (same category as `ai_parse_document`/
+`ai_extract`), applied at the DataFrame level via `F.expr`, not from
+inside a Python UDF. Verified live before writing any code, not assumed:
+`databricks-gte-large-en` is a `READY` Foundation Model API serving
+endpoint in the real workspace (confirmed via `databricks serving-
+endpoints list`, task `llm/v1/embeddings`, pay-per-token), and
+`ai_query('databricks-gte-large-en', text)` returns `ARRAY<DOUBLE>`
+directly — cast to `ARRAY<FLOAT>` on write, the conventional precision
+for a vector search embedding column. Confirmed live end to end: 246/246
+chunks embedded, 1024-dimension vectors (matches `gte-large-en`),
+correct `embedding_model` value on every row.
+
+`embedding_model` lives in its own config
+(`src/gold/config/embedding.yml`), **not** a bundle variable baked in at
+deploy time — a model change only needs a rerun, not a redeploy.
+Changing it is still a **migration**, not a config edit (below): two
+different embedding models produce vectors in incomparable spaces.
+
+### Vector Search — endpoint and index created, confirmed live
+
+A `STANDARD` Vector Search endpoint (`c360-rag-search`) and a
+`DELTA_SYNC` index (`customer360_catlg.stravito.gold_embeddings_index`,
+`index_subtype = HYBRID` — vector + keyword, Databricks' default for
+this configuration, not explicitly requested but consistent with this
+platform's own stated preference for hybrid retrieval) reading from
+`gold_embeddings`, `chunk_id` as primary key, `embedding_vector` as the
+**precomputed** embedding column (dimension 1024) — the index does not
+re-embed `chunk_text` itself. `pipeline_type: TRIGGERED`, matching this
+platform's batch-oriented job, not continuous sync: a sync has to be
+triggered explicitly (`databricks vector-search-indexes sync-index`)
+after a pipeline run that changes `gold_embeddings`, it does not happen
+automatically on every write.
+
+**No existing Vector Search endpoint in the workspace was reused** — the
+only one found (`claim-clearance-search`) was confirmed unrelated to
+this project (different naming, different purpose) before creating a
+new one. Creating a Vector Search endpoint is real, **ongoing**
+infrastructure cost (the endpoint runs continuously once created),
+distinct from the embedding calls themselves (pay-per-token, bounded) —
+flagged and confirmed with the user before provisioning it, not done
+silently.
 
 ### Embedding model selection
 

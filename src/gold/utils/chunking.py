@@ -276,7 +276,7 @@ def _chunk_one_document(pdf: pd.DataFrame, max_chunk_chars: int) -> pd.DataFrame
 
     now = datetime.datetime.utcnow()
     rows = []
-    for location_label, title, section_header, body_units in groups:
+    for group_index, (location_label, title, section_header, body_units) in enumerate(groups):
         header = _build_header(file_name, location_label, title, section_header)
         body_budget = max(max_chunk_chars - len(header), _MIN_BODY_BUDGET)
         packs = _pack_units_to_budget(body_units, body_budget)
@@ -284,7 +284,14 @@ def _chunk_one_document(pdf: pd.DataFrame, max_chunk_chars: int) -> pd.DataFrame
         for part_index, pack in enumerate(packs):
             chunk_text = header + "\n\n".join(pack)
             rows.append({
-                "chunk_id": f"{doc_id}_{_slug(location_label)}_{part_index}",
+                # group_index, not just location_label, is what makes this
+                # unique -- confirmed live as a real bug, not theoretical:
+                # multiple distinct section-groups commonly share the same
+                # location_label (e.g. several resume sections all on
+                # "Page 0"), and part_index alone only disambiguates a
+                # SPLIT within one group, never across different groups
+                # that happen to carry the same label.
+                "chunk_id": f"{doc_id}_{group_index}_{_slug(location_label)}_{part_index}",
                 "doc_id": doc_id,
                 "source_path": source_path,
                 "file_name": file_name,
