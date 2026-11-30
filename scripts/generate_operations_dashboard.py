@@ -80,6 +80,38 @@ GROUP BY DATE_TRUNC('day', ingestion_timestamp)
 ORDER BY ingestion_day
 """,
     },
+    {
+        "name": "bronze_oversized",
+        "displayName": "Bronze Oversized Files",
+        # Bronze-level: files whose content was never read at all because
+        # Spark's binaryFile source can't represent anything over
+        # max_capture_size_mb (see bronze_oversized_files' own DDL
+        # comment). Earlier and more accurate than silver's
+        # SKIPPED_MAX_SIZE for "too big to even capture" -- that one only
+        # ever ran against files bronze had already stored.
+        "query": f"""
+SELECT
+  COUNT(*) AS currently_oversized,
+  SUM(CASE WHEN detected_at >= CURRENT_TIMESTAMP - INTERVAL 7 DAYS THEN 1 ELSE 0 END) AS newly_detected_7d,
+  SUM(file_size) AS total_oversized_bytes
+FROM {CATALOG}.{SCHEMA}.bronze_oversized_files
+WHERE valid_to IS NULL
+""",
+    },
+    {
+        "name": "bronze_oversized_by_type",
+        "displayName": "Bronze Oversized Files by Type",
+        "query": f"""
+SELECT
+  file_type,
+  COUNT(*) AS file_count,
+  SUM(file_size) AS total_size_bytes
+FROM {CATALOG}.{SCHEMA}.bronze_oversized_files
+WHERE valid_to IS NULL
+GROUP BY file_type
+ORDER BY file_count DESC
+""",
+    },
     # --- Page 2: Parsing Health (silver, 7-day window) ---
     {
         "name": "parsing_health_7d",
@@ -341,6 +373,10 @@ PAGE_1 = [
     place(bar("files_by_type", "Active Files by Type", "bronze_by_type", "file_type", "file_count", "in_scope"), 0, 4, 6, 8),
     place(bar("size_by_type", "Storage by File Type (bytes)", "bronze_by_type", "file_type", "total_size_bytes"), 6, 4, 6, 8),
     place(line("ingestion_trend", "Ingestion Trend (7d)", "bronze_ingestion_timeline", "ingestion_day", "files_ingested"), 0, 12, 12, 8),
+    place(counter("currently_oversized", "Currently Oversized Files (uncaptured)", "bronze_oversized", "currently_oversized"), 0, 20, 3, 4),
+    place(counter("oversized_new_7d", "Newly Detected Oversized (7d)", "bronze_oversized", "newly_detected_7d"), 3, 20, 3, 4),
+    place(counter("oversized_bytes", "Total Oversized Bytes (uncaptured)", "bronze_oversized", "total_oversized_bytes"), 6, 20, 3, 4),
+    place(bar("oversized_by_type", "Oversized Files by Type", "bronze_oversized_by_type", "file_type", "file_count"), 0, 24, 6, 8),
 ]
 
 PAGE_2 = [

@@ -39,6 +39,40 @@ CREATE TABLE IF NOT EXISTS bronze_documents (
 
 -- COMMAND ----------
 
+-- Files whose content exceeds ingestion_scope.yml's max_capture_size_mb
+-- never get a bronze_documents row at all -- Spark's binaryFile source
+-- reads a file's full bytes into a single Array[Byte]-backed column
+-- value, which has a hard ~2GB ceiling (Int.MAX_VALUE) regardless of
+-- cluster memory; confirmed live against a real >2GB file in the
+-- source volume. No content/content_hash column here -- there are no
+-- bytes to hash, and (source_path, file_size, file_modification_time)
+-- is already a sufficient fingerprint for SCD2 sequencing without one.
+--
+-- SCD2 (valid_from/valid_to), same convention as bronze_documents, same
+-- apply_scd2 merge logic -- this is "current state of files bronze
+-- can't capture", tracked the same way bronze tracks files it can.
+-- volume_to_bronze_ingestion.py keeps this in sync with
+-- bronze_documents automatically: whichever table does NOT get a fresh
+-- row for a doc_id this run, but had an open row from a previous run,
+-- has that row closed (via close_resolved_rows) -- a file rectified
+-- below max_capture_size_mb closes its row here and gets picked up by
+-- the normal bronze_documents path with zero manual intervention, on
+-- the very next scheduled run.
+CREATE TABLE IF NOT EXISTS bronze_oversized_files (
+  doc_id                 STRING,
+  source_path            STRING,
+  file_name              STRING,
+  file_type              STRING,
+  file_size              BIGINT,
+  file_modification_time TIMESTAMP,
+  detected_at            TIMESTAMP,
+  in_scope               BOOLEAN,
+  valid_from             TIMESTAMP,
+  valid_to               TIMESTAMP
+) USING DELTA;
+
+-- COMMAND ----------
+
 -- Append-only audit trail of every file this platform has detected as
 -- removed from the volume -- Auto Loader can never see a deletion
 -- itself, so a separate job (reconcile_deletions.py) writes here.

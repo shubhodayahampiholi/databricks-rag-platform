@@ -57,6 +57,32 @@
       ]
     },
     {
+      "name": "bronze_oversized",
+      "displayName": "Bronze Oversized Files",
+      "queryLines": [
+        "SELECT\n",
+        "  COUNT(*) AS currently_oversized,\n",
+        "  SUM(CASE WHEN detected_at >= CURRENT_TIMESTAMP - INTERVAL 7 DAYS THEN 1 ELSE 0 END) AS newly_detected_7d,\n",
+        "  SUM(file_size) AS total_oversized_bytes\n",
+        "FROM customer360_catlg.stravito.bronze_oversized_files\n",
+        "WHERE valid_to IS NULL\n"
+      ]
+    },
+    {
+      "name": "bronze_oversized_by_type",
+      "displayName": "Bronze Oversized Files by Type",
+      "queryLines": [
+        "SELECT\n",
+        "  file_type,\n",
+        "  COUNT(*) AS file_count,\n",
+        "  SUM(file_size) AS total_size_bytes\n",
+        "FROM customer360_catlg.stravito.bronze_oversized_files\n",
+        "WHERE valid_to IS NULL\n",
+        "GROUP BY file_type\n",
+        "ORDER BY file_count DESC\n"
+      ]
+    },
+    {
       "name": "parsing_health_7d",
       "displayName": "Parsing Health (7d)",
       "queryLines": [
@@ -608,6 +634,187 @@
             "x": 0,
             "y": 12,
             "width": 12,
+            "height": 8
+          }
+        },
+        {
+          "widget": {
+            "name": "currently_oversized",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "bronze_oversized",
+                  "fields": [
+                    {
+                      "name": "currently_oversized",
+                      "expression": "`currently_oversized`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "Currently Oversized Files (uncaptured)",
+                "showTitle": true
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "currently_oversized"
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 20,
+            "width": 3,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "oversized_new_7d",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "bronze_oversized",
+                  "fields": [
+                    {
+                      "name": "newly_detected_7d",
+                      "expression": "`newly_detected_7d`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "Newly Detected Oversized (7d)",
+                "showTitle": true
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "newly_detected_7d"
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 20,
+            "width": 3,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "oversized_bytes",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "bronze_oversized",
+                  "fields": [
+                    {
+                      "name": "total_oversized_bytes",
+                      "expression": "`total_oversized_bytes`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "frame": {
+                "title": "Total Oversized Bytes (uncaptured)",
+                "showTitle": true
+              },
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "total_oversized_bytes"
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 20,
+            "width": 3,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "oversized_by_type",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "bronze_oversized_by_type",
+                  "fields": [
+                    {
+                      "name": "file_type",
+                      "expression": "`file_type`"
+                    },
+                    {
+                      "name": "file_count",
+                      "expression": "`file_count`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "frame": {
+                "title": "Oversized Files by Type",
+                "showTitle": true
+              },
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "file_type",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                },
+                "y": {
+                  "fieldName": "file_count",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main_query"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 24,
+            "width": 6,
             "height": 8
           }
         }

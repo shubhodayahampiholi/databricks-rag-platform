@@ -70,3 +70,28 @@ def apply_scd2(target_table: str, changes_df: DataFrame, key_col: str, sequence_
         )
         .execute()
     )
+
+
+def close_resolved_rows(target_table: str, resolved_df: DataFrame, key_col: str, sequence_col: str) -> None:
+    """Closes target_table's open row (valid_to IS NULL) for every key in
+    resolved_df, with NO insert branch -- unlike apply_scd2, this never
+    writes a new current row, because resolved_df's own data already
+    went somewhere else this run (a different table entirely, not a new
+    version of this one). Exists for exactly one situation: a doc_id
+    just got captured on one side of a size-based (or similar) split
+    and this table is the OTHER side, so whatever open row it was
+    holding for that doc_id is now stale and should retire quietly, not
+    be superseded by a row that doesn't belong in this table's schema.
+    valid_to uses resolved_df's own sequence_col value, same convention
+    apply_scd2 uses when closing a row, so a resolved row's valid_to
+    lines up with the real event that resolved it, not whenever this
+    job happened to run."""
+    spark = resolved_df.sparkSession
+    deduped = resolved_df.select(key_col, sequence_col).dropDuplicates([key_col])
+    target = DeltaTable.forName(spark, target_table)
+    (
+        target.alias("t")
+        .merge(deduped.alias("s"), f"t.{key_col} = s.{key_col} AND t.valid_to IS NULL")
+        .whenMatchedUpdate(set={"valid_to": f"s.{sequence_col}"})
+        .execute()
+    )

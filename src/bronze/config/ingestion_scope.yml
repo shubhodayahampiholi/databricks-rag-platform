@@ -10,5 +10,16 @@
 # this team's bronze to ONLY those types -- anything else, including
 # unrecognized types, is never written to bronze_documents at all. This is
 # a deliberate per-team scoping decision, not a content-validity judgment.
+#
+# max_capture_size_mb: files above this size never get their content
+# read at all -- Spark's binaryFile source materializes a file's full
+# bytes into a single column value, which has a hard ~2GB ceiling
+# regardless of this setting, so this must stay comfortably under that
+# (default 100MB matches silver's own max_file_size_mb in parsing.yml --
+# capturing bytes bronze's own parsing stage would just skip anyway is
+# dead weight). A row for the file is still written, to
+# bronze_oversized_files instead of bronze_documents -- see
+# volume_to_bronze_ingestion.py.
 ingestion_scope:
   allowed_file_types: null
+  max_capture_size_mb: 100

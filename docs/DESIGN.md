@@ -221,6 +221,95 @@ version for that path. This also means a deletion for a path bronze's own
 history shows no evidence of ever being alive is a real, meaningful
 distinction silver uses (see below) — not a hypothetical.
 
+### Oversized files — a hard Spark ceiling, not a config knob
+
+**Real bug, caught against the actual organization's corpus, not a
+hypothetical**: Auto Loader's `cloudFiles.format = "binaryFile"`
+materializes a file's full bytes into one `Array[Byte]`-backed `content`
+column value. That has a hard ~2GB ceiling (`Int.MAX_VALUE` array
+elements) regardless of cluster size, and the real corpus has files
+above it — confirmed live, the ingestion job failed on one. Worse: bronze
+had zero size-based scoping before this fix, so it unconditionally tried
+to read bytes for every in-scope file by *type*, with no size check at
+all — silver's own `max_file_size_mb` guardrail (below) only ever ran
+*after* bronze had already (attempted to) capture the bytes, far too
+late for anything near or above 2GB.
+
+Checked against the actual production volume before deciding a
+threshold, not guessed: of 25,792 real files, 25,285 (≈98%) are under
+100MB and 507 (≈2%) are over it — which is also silver's existing
+`max_file_size_mb` cutoff for skipping parsing, so bronze capturing
+bytes beyond that was already dead weight regardless of the 2GB issue.
+`ingestion_scope.yml` gained its own `max_capture_size_mb` (default
+100MB) for this reason: same number today, but a deliberately separate
+knob from silver's, since "can we safely store these bytes" and "is it
+worth parsing them" are different questions that happen to share an
+answer right now.
+
+**Classification happens on `length`** (file-listing metadata, always
+available without opening the file), strictly before `content` is
+selected anywhere in either downstream branch — Spark's column pruning
+then guarantees bytes are never read for a row that only flows into the
+oversized branch, regardless of how large the real file is.
+`oversized_meta` additionally `.drop("content")`s immediately, before
+even an `.isEmpty()` check, rather than relying on exactly when Catalyst
+notices the column is unused — this is the one invariant the whole fix
+depends on, so it isn't left to inference.
+
+Oversized files aren't silently dropped — that would lose visibility
+into a governed volume accumulating files this pipeline can't handle at
+all. They get a row in a new table, **`bronze_oversized_files`**
+(SCD2, same `apply_scd2` merge logic as `bronze_documents`, no
+`content`/`content_hash` — there are no bytes to hash, and
+`(source_path, file_size, file_modification_time)` is already a
+sufficient fingerprint for sequencing):
+
+```
+doc_id                   string    -- sha256(source_path)
+source_path              string
+file_name                string
+file_type                string
+file_size                bigint
+file_modification_time   timestamp
+detected_at               timestamp
+in_scope                 boolean
+valid_from                timestamp
+valid_to                  timestamp -- NULL = still currently oversized
+```
+
+**Auto-pickup on rectification, with no manual intervention** — this was
+the actual requirement, not just "don't crash": when a file is
+replaced at the same path with something under the threshold, Auto
+Loader (`allowOverwrites = true`, unchanged) re-emits it like any other
+overwrite. The *same* `_process_captures_batch` run that captures it
+normally into `bronze_documents` also calls `close_resolved_rows` (a new
+sibling to `apply_scd2` in `utils/scd2.py` — update-only, no insert
+branch, since the resolved row's data already went into the other table
+this run) against `bronze_oversized_files` for that doc_id, closing the
+stale open row. No separate job, no backfill script, no operator action
+— the next scheduled run just does it.
+
+**Scope decision, deliberate**: the reverse transition (a previously
+small file grows past the threshold) writes the new oversized row but
+does *not* close the existing `bronze_documents` row — it's left as the
+last successfully captured snapshot, stale but not fabricated-deleted.
+Closing it would need a `tombstone`-shaped "exists but uncapturable"
+state bronze doesn't have today; the asymmetry is intentional, not an
+oversight, and `bronze_oversized_files` is the authority on current
+oversized status either way. Deletion is handled too, directly in
+`reconcile_deletions.py` — a file deleted while still oversized closes
+its `bronze_oversized_files` row via the same `close_resolved_rows`,
+with no audit-table round trip (there's no content in that row to
+preserve the way a real bronze_documents tombstone needs one).
+
+Verified live against the real workspace, not just read for logic: a
+~101MB test file dropped into an isolated subfolder of the real volume
+landed in `bronze_oversized_files` with `content` absent from
+`bronze_documents` entirely; overwriting it with a small file and
+re-running closed the oversized row and produced a normal
+`bronze_documents` row with real content captured — the exact
+rectification cycle this was built for.
+
 ### Bronze DDL
 
 Lives in `notebooks/00_create_tables.sql` — a single idempotent SQL

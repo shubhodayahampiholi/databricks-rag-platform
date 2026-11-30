@@ -22,6 +22,8 @@ resources:
               - "/Volumes/${var.team_catalog}/${var.team_schema}/${var.source_volume_name}"
               - "--bronze-table"
               - "${var.team_catalog}.${var.team_schema}.bronze_documents"
+              - "--oversized-table"
+              - "${var.team_catalog}.${var.team_schema}.bronze_oversized_files"
               - "--deletion-audit-table"
               - "${var.team_catalog}.${var.team_schema}.bronze_deletion_audit"
               - "--ingestion-scope-config-path"
@@ -48,6 +50,8 @@ resources:
               - "/Volumes/${var.team_catalog}/${var.team_schema}/${var.source_volume_name}"
               - "--bronze-table"
               - "${var.team_catalog}.${var.team_schema}.bronze_documents"
+              - "--oversized-table"
+              - "${var.team_catalog}.${var.team_schema}.bronze_oversized_files"
               - "--deletion-audit-table"
               - "${var.team_catalog}.${var.team_schema}.bronze_deletion_audit"
 
